@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const Salon = require('../models/salon');
+const { ensureNotificationIndexes } = require('../utils/notificationIndexes');
 const backfillAccountUids = require('../utils/backfillAccountUids');
 
 const sampleSalons = [
@@ -58,6 +59,7 @@ const connectDB = async () => {
   if (!uri) throw new Error('Set DB_URI to a MongoDB connection string before starting.');
 
   await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
+  await ensureNotificationIndexes();
   await backfillAccountUids();
 
   if (process.env.SEED_DEMO_SALONS === 'true' && (await Salon.countDocuments()) === 0) {
