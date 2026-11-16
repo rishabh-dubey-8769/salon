@@ -3,7 +3,7 @@ const { generateAccountUid } = require('../utils/accountUid');
 
 const userSchema = new mongoose.Schema(
   {
-    uid: { type: String, unique: true, sparse: true, immutable: true, match: /^[CS]\d{24}$/ },
+    uid: { type: String, unique: true, sparse: true, immutable: true, match: /^[ACS]\d{24}$/ },
     name: { type: String, required: true, trim: true, maxlength: 80 },
     email: { type: String, trim: true, lowercase: true, unique: true, sparse: true },
     phone: { type: String, trim: true, unique: true, sparse: true },
@@ -27,7 +27,7 @@ const userSchema = new mongoose.Schema(
 );
 
 userSchema.pre('validate', function assignAccountUid() {
-  if (this.isNew && ['user', 'owner'].includes(this.role) && !this.uid) {
+  if (this.isNew && ['user', 'owner', 'admin'].includes(this.role) && !this.uid) {
     this.uid = generateAccountUid(this.role);
   }
 });
