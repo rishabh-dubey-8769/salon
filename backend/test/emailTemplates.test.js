@@ -2,12 +2,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const Otp = require('../models/otp');
 const { issueOtp } = require('../utils/otp');
-const sendMessageEmail = require('../utils/sendMessageEmail');
 const sendBookingRejectionEmail = require('../utils/sendBookingRejectionEmail');
 const sendBrevoEmail = require('../utils/sendBrevoEmail');
 const {
   buildOtpEmail,
-  buildMessageEmail,
   buildRejectionEmail,
 } = require('../utils/emailTemplates');
 
@@ -73,12 +71,7 @@ test('OTP delivery sends the matching rich email template for sign-up and passwo
   }
 });
 
-test('email templates escape user-provided content and include readable text alternatives', () => {
-  const message = buildMessageEmail({
-    sender: { name: '<Taylor>', email: 'taylor@example.com', role: 'user' },
-    context: 'Salon <One>',
-    message: '<img src=x onerror=alert(1)>',
-  });
+test('booking email templates escape user-provided content and include readable text alternatives', () => {
   const rejection = buildRejectionEmail({
     customerName: '<Alex>',
     salonName: 'Salon & Co',
@@ -86,11 +79,6 @@ test('email templates escape user-provided content and include readable text alt
     feedbackUrl: 'https://example.com/feedback?token=abc&source=email',
   });
 
-  assert.match(message.subject, /Salon <One>/);
-  assert.match(message.html, /&lt;Taylor&gt;/);
-  assert.match(message.html, /&lt;img src=x onerror=alert\(1\)&gt;/);
-  assert.doesNotMatch(message.html, /<img src=x/);
-  assert.match(message.text, /<img src=x onerror=alert\(1\)>/);
   assert.match(rejection.html, /&lt;Alex&gt;/);
   assert.match(rejection.html, /&lt;script&gt;reason&lt;\/script&gt;/);
   assert.match(rejection.html, /Share your feedback/);
@@ -131,7 +119,7 @@ test('Brevo email delivery fails explicitly when credentials are missing or the 
   }
 });
 
-test('direct messages and booking notices send branded HTML and text email alternatives', async () => {
+test('booking notices send branded HTML and text email alternatives', async () => {
   const originalFetch = global.fetch;
   const originalBrevoApiKey = process.env.BREVO_API_KEY;
   const originalEmailFrom = process.env.EMAIL_FROM;
@@ -143,12 +131,6 @@ test('direct messages and booking notices send branded HTML and text email alter
     return { ok: true, status: 201 };
   };
   try {
-    await sendMessageEmail({
-      to: 'owner@example.com',
-      sender: { name: 'Customer', email: 'customer@example.com', role: 'user' },
-      context: 'Studio One',
-      message: 'Hello, I have a question.',
-    });
     await sendBookingRejectionEmail({
       to: 'customer@example.com',
       customerName: 'Customer',
@@ -156,12 +138,9 @@ test('direct messages and booking notices send branded HTML and text email alter
       reason: 'Customer did not arrive',
       feedbackUrl: 'https://example.com/feedback',
     });
-    assert.match(sentEmails[0].subject, /New message about Studio One/);
-    assert.match(sentEmails[0].htmlContent, /A personal message/);
-    assert.match(sentEmails[1].subject, /update about your Studio One booking/i);
-    assert.match(sentEmails[1].htmlContent, /Share your feedback/);
+    assert.match(sentEmails[0].subject, /update about your Studio One booking/i);
+    assert.match(sentEmails[0].htmlContent, /Share your feedback/);
     assert.ok(sentEmails.every((email) => email.textContent && email.htmlContent && email.sender.name === 'SalonFlow'));
-    assert.deepEqual(sentEmails[0].replyTo, { email: 'customer@example.com' });
   } finally {
     global.fetch = originalFetch;
     if (originalBrevoApiKey === undefined) delete process.env.BREVO_API_KEY;

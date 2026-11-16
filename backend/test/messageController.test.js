@@ -1,0 +1,463 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
+const Conversation = require('../models/conversation');
+const Salon = require('../models/salon');
+const User = require('../models/user');
+const {
+  getConversation,
+  getInbox,
+  getUnreadMessages,
+  listRecipients,
+  sendConversationMessage,
+} = require('../controllers/messageController');
+
+const createResponse = () => ({
+  statusCode: 200,
+  body: null,
+  status(code) {
+    this.statusCode = code;
+    return this;
+  },
+  json(body) {
+    this.body = body;
+    return this;
+  },
+});
+
+test('conversation reads are restricted to its participants', async () => {
+  const originalFindOne = Conversation.findOne;
+  const userId = new mongoose.Types.ObjectId();
+  Conversation.findOne = async () => null;
+  const response = createResponse();
+
+  try {
+    await getConversation({
+      params: { id: new mongoose.Types.ObjectId().toString() },
+      user: { _id: userId },
+    }, response, (error) => {
+      throw error;
+    });
+
+    assert.equal(response.statusCode, 404);
+    assert.equal(response.body.message, 'Conversation not found.');
+  } finally {
+    Conversation.findOne = originalFindOne;
+  }
+});
+
+test('conversation reads return reply snapshots for quote navigation', async () => {
+  const originals = {
+    findOne: Conversation.findOne,
+    updateOne: Conversation.updateOne,
+    userFindById: User.findById,
+  };
+  const viewerId = new mongoose.Types.ObjectId();
+  const counterpartId = new mongoose.Types.ObjectId();
+  const conversationId = new mongoose.Types.ObjectId();
+  const messageId = new mongoose.Types.ObjectId();
+  const sourceMessageId = new mongoose.Types.ObjectId();
+  const conversation = {
+    _id: conversationId,
+    participantIds: [viewerId, counterpartId],
+    messages: [],
+  };
+  const populatedConversation = {
+    _id: conversationId,
+    participantIds: [
+      { _id: viewerId, role: 'user' },
+      { _id: counterpartId, name: 'Salon owner', role: 'owner' },
+    ],
+    messages: [{
+      _id: messageId,
+      senderId: viewerId,
+      recipientId: counterpartId,
+      text: 'Here is my reply.',
+      replyTo: {
+        messageId: sourceMessageId,
+        senderId: counterpartId,
+        text: 'The original message.',
+        createdAt: new Date('2026-01-02T03:04:05.000Z'),
+      },
+      createdAt: new Date(),
+      readAt: null,
+    }],
+  };
+  let findCount = 0;
+  Conversation.findOne = () => {
+    findCount += 1;
+    if (findCount === 1) return Promise.resolve(conversation);
+    return { populate: () => ({ lean: async () => populatedConversation }) };
+  };
+  Conversation.updateOne = async () => ({ acknowledged: true });
+  User.findById = () => ({ select: async () => ({ role: 'owner' }) });
+
+  try {
+    const response = createResponse();
+    await getConversation({
+      params: { id: conversationId.toString() },
+      user: { _id: viewerId, role: 'admin', isActive: true },
+    }, response, (error) => { throw error; });
+
+    assert.deepEqual(response.body.conversation.messages[0].replyTo, {
+      messageId: sourceMessageId.toString(),
+      senderId: counterpartId.toString(),
+      text: 'The original message.',
+      createdAt: new Date('2026-01-02T03:04:05.000Z'),
+    });
+  } finally {
+    Conversation.findOne = originals.findOne;
+    Conversation.updateOne = originals.updateOne;
+    User.findById = originals.userFindById;
+  }
+});
+
+test('conversation details expose contact fields only to roles authorized to see them', async () => {
+  const originals = {
+    findOne: Conversation.findOne,
+    updateOne: Conversation.updateOne,
+    userFindById: User.findById,
+    salonFind: Salon.find,
+  };
+  const viewerId = new mongoose.Types.ObjectId();
+  const counterpartId = new mongoose.Types.ObjectId();
+  const conversationId = new mongoose.Types.ObjectId();
+  const messageId = new mongoose.Types.ObjectId();
+
+  const readAs = async (viewerRole, counterpartRole, blockingSalons = []) => {
+    const conversation = {
+      _id: conversationId,
+      participantIds: [viewerId, counterpartId],
+      messages: [],
+    };
+    const populated = {
+      ...conversation,
+      participantIds: [
+        { _id: viewerId, role: viewerRole },
+        {
+          _id: counterpartId,
+          name: 'Chat participant',
+          role: counterpartRole,
+          email: 'person@example.com',
+          uid: 'C123',
+          phone: '+14155550123',
+          contactPhone: '+14155550124',
+          isActive: false,
+        },
+      ],
+      messages: [{
+        _id: messageId,
+        senderId: viewerId,
+        recipientId: counterpartId,
+        text: 'Hello',
+        createdAt: new Date(),
+        readAt: null,
+      }],
+    };
+    let findCount = 0;
+    Conversation.findOne = () => {
+      findCount += 1;
+      if (findCount === 1) return Promise.resolve(conversation);
+      return { populate: () => ({ lean: async () => populated }) };
+    };
+    Conversation.updateOne = async () => ({ acknowledged: true });
+    User.findById = () => ({ select: async () => ({ role: counterpartRole }) });
+    Salon.find = () => ({
+      select() { return this; },
+      lean: async () => blockingSalons,
+    });
+
+    const response = createResponse();
+    await getConversation({
+      params: { id: conversationId.toString() },
+      user: { _id: viewerId, role: viewerRole, isActive: true },
+    }, response, (error) => {
+      throw error;
+    });
+    return response.body.conversation.participant;
+  };
+
+  try {
+    const ownerView = await readAs('owner', 'user', [{ _id: new mongoose.Types.ObjectId() }]);
+    assert.equal(ownerView.email, 'person@example.com');
+    assert.equal(ownerView.contactPhone, undefined);
+    assert.equal(ownerView.phone, undefined);
+    assert.equal(ownerView.ownerBlockedSalonIds.length, 1);
+
+    const customerView = await readAs('user', 'owner');
+    assert.equal(customerView.email, 'person@example.com');
+    assert.equal(customerView.contactPhone, '+14155550124');
+
+    const adminView = await readAs('admin', 'owner');
+    assert.equal(adminView.uid, 'C123');
+    assert.equal(adminView.contactPhone, '+14155550124');
+    assert.equal(adminView.isActive, false);
+  } finally {
+    Conversation.findOne = originals.findOne;
+    Conversation.updateOne = originals.updateOne;
+    User.findById = originals.userFindById;
+    Salon.find = originals.salonFind;
+  }
+});
+
+test('message inbox returns conversations in ten-item pages', async () => {
+  const originalFind = Conversation.find;
+  const originalCountDocuments = Conversation.countDocuments;
+  const userId = new mongoose.Types.ObjectId();
+  let requestedSkip;
+  let requestedLimit;
+  const filter = { participantIds: userId };
+
+  Conversation.countDocuments = async (query) => {
+    assert.deepEqual(query, filter);
+    return 25;
+  };
+  Conversation.find = (query) => {
+    assert.deepEqual(query, filter);
+    return {
+      populate() { return this; },
+      sort() { return this; },
+      skip(value) { requestedSkip = value; return this; },
+      limit(value) { requestedLimit = value; return this; },
+      lean: async () => [],
+    };
+  };
+  const response = createResponse();
+
+  try {
+    await getInbox({
+      user: { _id: userId, role: 'user', isActive: true },
+      query: { page: '2', limit: '10' },
+    }, response, (error) => {
+      throw error;
+    });
+
+    assert.equal(requestedSkip, 10);
+    assert.equal(requestedLimit, 10);
+    assert.equal(response.body.page, 2);
+    assert.equal(response.body.pages, 3);
+    assert.equal(response.body.total, 25);
+
+    const invalidResponse = createResponse();
+    await getInbox({
+      user: { _id: userId, role: 'user', isActive: true },
+      query: { page: '0', limit: '10' },
+    }, invalidResponse, (error) => {
+      throw error;
+    });
+    assert.equal(invalidResponse.statusCode, 400);
+  } finally {
+    Conversation.find = originalFind;
+    Conversation.countDocuments = originalCountDocuments;
+  }
+});
+
+test('navigation unread count represents chats, while inbox items keep per-message counts', async () => {
+  const originalAggregate = Conversation.aggregate;
+  const userId = new mongoose.Types.ObjectId();
+  Conversation.aggregate = async (pipeline) => {
+    assert.deepEqual(pipeline[0].$match, {
+      participantIds: userId,
+      messages: { $elemMatch: { recipientId: userId, readAt: null } },
+    });
+    assert.deepEqual(pipeline[1], { $count: 'count' });
+    assert.equal(pipeline.some((stage) => stage.$unwind), false);
+    return [{ count: 1 }];
+  };
+  const response = createResponse();
+
+  try {
+    await getUnreadMessages({ user: { _id: userId } }, response, (error) => {
+      throw error;
+    });
+
+    assert.equal(response.body.unreadCount, 1);
+  } finally {
+    Conversation.aggregate = originalAggregate;
+  }
+});
+
+test('admin recipient search includes account identifiers and contact numbers only for admins', async () => {
+  const originalFind = User.find;
+  const adminId = new mongoose.Types.ObjectId();
+  const resultRows = [{ name: 'Customer', role: 'user', uid: 'C123' }];
+  const response = createResponse();
+  let filter;
+  let selectedFields;
+
+  User.find = (query) => {
+    filter = query;
+    return {
+      select(fields) {
+        selectedFields = fields;
+        return this;
+      },
+      sort() {
+        return this;
+      },
+      limit() {
+        return this;
+      },
+      lean: async () => resultRows,
+    };
+  };
+
+  try {
+    await listRecipients({
+      user: { _id: adminId, role: 'admin' },
+      query: { search: '+1 (415) 555-0123' },
+    }, response, (error) => {
+      throw error;
+    });
+
+    assert.deepEqual(filter.$or.map((entry) => Object.keys(entry)[0]), [
+      'name',
+      'uid',
+      'email',
+      'contactPhone',
+      'phone',
+      'contactPhone',
+      'phone',
+    ]);
+    assert.ok(filter.$or.some((entry) => entry.phone?.source === '14155550123'));
+    assert.match(selectedFields, /email/);
+    assert.match(selectedFields, /contactPhone/);
+    assert.match(selectedFields, /phone/);
+    assert.equal(response.body.recipients, resultRows);
+
+    await listRecipients({
+      user: { _id: adminId, role: 'user' },
+      query: { search: '+1 (415) 555-0123' },
+    }, createResponse(), (error) => {
+      throw error;
+    });
+    assert.deepEqual(filter.$or.map((entry) => Object.keys(entry)[0]), ['name', 'uid']);
+    assert.doesNotMatch(selectedFields, /email|contactPhone|phone/);
+  } finally {
+    User.find = originalFind;
+  }
+});
+
+test('sending a chat message keeps only the latest ten messages', async () => {
+  const originalFindOne = Conversation.findOne;
+  const originalFindOneAndUpdate = Conversation.findOneAndUpdate;
+  const originalUserFindOne = User.findOne;
+  const senderId = new mongoose.Types.ObjectId();
+  const recipientId = new mongoose.Types.ObjectId();
+  const conversationId = new mongoose.Types.ObjectId();
+  const messageId = new mongoose.Types.ObjectId();
+  let updateFilter;
+  let update;
+
+  Conversation.findOne = async () => ({
+    _id: conversationId,
+    participantIds: [senderId, recipientId],
+  });
+  Conversation.findOneAndUpdate = async (filter, changes) => {
+    updateFilter = filter;
+    update = changes;
+    return {
+      messages: [{
+        _id: messageId,
+        text: 'Hello',
+        createdAt: new Date(),
+        readAt: null,
+      }],
+    };
+  };
+  User.findOne = () => ({
+    select: async () => ({ _id: recipientId, isActive: true, role: 'owner' }),
+  });
+  const response = createResponse();
+
+  try {
+    await sendConversationMessage({
+      params: { id: conversationId.toString() },
+      user: { _id: senderId, role: 'user', isActive: true },
+      body: { message: '  Hello  ' },
+    }, response, (error) => {
+      throw error;
+    });
+
+    assert.equal(response.statusCode, 201);
+    assert.equal(response.body.sentMessage.text, 'Hello');
+    assert.deepEqual(updateFilter.participantIds.$all, [senderId, recipientId]);
+    assert.equal(update.$push.messages.$slice, -10);
+  } finally {
+    Conversation.findOne = originalFindOne;
+    Conversation.findOneAndUpdate = originalFindOneAndUpdate;
+    User.findOne = originalUserFindOne;
+  }
+});
+
+test('reply messages store a snapshot and reference only a message in the same conversation', async () => {
+  const originals = {
+    findOne: Conversation.findOne,
+    findOneAndUpdate: Conversation.findOneAndUpdate,
+    userFindById: User.findById,
+  };
+  const senderId = new mongoose.Types.ObjectId();
+  const recipientId = new mongoose.Types.ObjectId();
+  const conversationId = new mongoose.Types.ObjectId();
+  const originalMessageId = new mongoose.Types.ObjectId();
+  const sentMessageId = new mongoose.Types.ObjectId();
+  const originalMessage = {
+    _id: originalMessageId,
+    senderId: recipientId,
+    recipientId: senderId,
+    text: 'Original message',
+    createdAt: new Date('2026-01-02T03:04:05.000Z'),
+  };
+  let update;
+  Conversation.findOne = async () => ({
+    _id: conversationId,
+    participantIds: [senderId, recipientId],
+    messages: [originalMessage],
+  });
+  Conversation.findOneAndUpdate = async (_filter, changes) => {
+    update = changes;
+    return {
+      messages: [{
+        _id: sentMessageId,
+        senderId,
+        recipientId,
+        text: 'Reply message',
+        replyTo: changes.$push.messages.$each[0].replyTo,
+        createdAt: new Date(),
+        readAt: null,
+      }],
+    };
+  };
+  User.findById = () => ({
+    select: async () => ({ _id: recipientId, isActive: true, role: 'owner' }),
+  });
+
+  try {
+    const response = createResponse();
+    await sendConversationMessage({
+      params: { id: conversationId.toString() },
+      user: { _id: senderId, role: 'user', isActive: true },
+      body: { message: 'Reply message', replyToMessageId: originalMessageId.toString() },
+    }, response, (error) => { throw error; });
+
+    assert.equal(response.statusCode, 201);
+    assert.equal(update.$push.messages.$each[0].replyTo.messageId, originalMessageId);
+    assert.equal(response.body.sentMessage.replyTo.messageId, originalMessageId.toString());
+    assert.equal(response.body.sentMessage.replyTo.senderId, recipientId.toString());
+    assert.equal(response.body.sentMessage.replyTo.text, 'Original message');
+    assert.equal(response.body.sentMessage.replyTo.createdAt.toISOString(), '2026-01-02T03:04:05.000Z');
+
+    const invalidReferenceResponse = createResponse();
+    await sendConversationMessage({
+      params: { id: conversationId.toString() },
+      user: { _id: senderId, role: 'user', isActive: true },
+      body: { message: 'Reply to a missing message', replyToMessageId: new mongoose.Types.ObjectId().toString() },
+    }, invalidReferenceResponse, (error) => { throw error; });
+    assert.equal(invalidReferenceResponse.statusCode, 400);
+    assert.match(invalidReferenceResponse.body.message, /no longer available/i);
+  } finally {
+    Conversation.findOne = originals.findOne;
+    Conversation.findOneAndUpdate = originals.findOneAndUpdate;
+    User.findById = originals.userFindById;
+  }
+});

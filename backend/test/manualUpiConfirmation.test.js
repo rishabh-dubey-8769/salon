@@ -2,6 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 const Booking = require('../models/booking');
+const Notification = require('../models/notification');
+const Salon = require('../models/salon');
 const { queueForSalon } = require('../utils/queue');
 const {
   confirmManagedBookingPayment,
@@ -26,22 +28,27 @@ test('admin can confirm a pending UPI booking without a submitted reference', as
     findOneAndUpdate: Booking.findOneAndUpdate,
     find: Booking.find,
     updateOne: Booking.updateOne,
+    salonFindById: Salon.findById,
+    notificationUpdateOne: Notification.updateOne,
   };
   const salonId = new mongoose.Types.ObjectId();
   const booking = {
     _id: new mongoose.Types.ObjectId(),
     salonId,
+    userId: new mongoose.Types.ObjectId(),
     status: 'waiting',
     priority: 'standard',
     queueSequence: 1,
     appointmentDate: new Date().toISOString().slice(0, 10),
     appointmentTimeZone: 'UTC',
-    services: [],
+    services: [{ name: 'Trim', price: 35, durationMinutes: 30 }],
+    total: 35,
   };
   let capturedFilter;
   let capturedUpdate;
   let capturedQueueFilter;
   let queueWaitUpdate;
+  let notificationUpdate;
   Booking.findOneAndUpdate = async (filter, update) => {
     capturedFilter = filter;
     capturedUpdate = update;
@@ -57,6 +64,23 @@ test('admin can confirm a pending UPI booking without a submitted reference', as
   Booking.updateOne = async (filter, update) => {
     queueWaitUpdate = { filter, update };
     return { acknowledged: true };
+  };
+  Salon.findById = () => ({
+    select() { return this; },
+    populate() { return this; },
+    lean: async () => ({
+      _id: salonId,
+      name: 'Studio One',
+      address: '1 Main Street',
+      city: 'Springfield',
+      lat: 10,
+      lng: 20,
+      ownerId: { email: 'owner@example.test', contactPhone: '+15551234567' },
+    }),
+  });
+  Notification.updateOne = async (filter, update, options) => {
+    notificationUpdate = { filter, update, options };
+    return { upsertedCount: 1 };
   };
 
   try {
@@ -79,10 +103,23 @@ test('admin can confirm a pending UPI booking without a submitted reference', as
     assert.deepEqual(capturedQueueFilter.status.$in, ['waiting', 'in_service']);
     assert.equal(queueWaitUpdate.filter._id, booking._id.toString());
     assert.equal(queueWaitUpdate.update.$set.estimatedWaitMinutes, 0);
+    assert.equal(notificationUpdate.filter.userId.toString(), booking.userId.toString());
+    assert.equal(notificationUpdate.filter.bookingId.toString(), booking._id.toString());
+    assert.equal(notificationUpdate.filter.type, 'booking_confirmed');
+    assert.equal(notificationUpdate.update.$setOnInsert.details.queuePosition, 1);
+    assert.equal(notificationUpdate.update.$setOnInsert.details.estimatedWaitMinutes, 0);
+    assert.deepEqual(notificationUpdate.update.$setOnInsert.details.services, [
+      { name: 'Trim', price: 35, durationMinutes: 30 },
+    ]);
+    assert.equal(notificationUpdate.update.$setOnInsert.details.total, 35);
+    assert.match(notificationUpdate.update.$setOnInsert.details.mapUrl, /10%2C20/);
+    assert.equal(notificationUpdate.options.upsert, true);
   } finally {
     Booking.findOneAndUpdate = originals.findOneAndUpdate;
     Booking.find = originals.find;
     Booking.updateOne = originals.updateOne;
+    Salon.findById = originals.salonFindById;
+    Notification.updateOne = originals.notificationUpdateOne;
   }
 });
 
