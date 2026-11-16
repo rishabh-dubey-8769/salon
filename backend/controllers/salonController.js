@@ -46,6 +46,8 @@ const getSalons = async (req, res, next) => {
       }
     }
     const query = { isApproved: true, isActive: true };
+    const blockedOwnerIds = await User.find({ role: 'owner', isActive: false }).distinct('_id');
+    if (blockedOwnerIds.length) query.ownerId = { $nin: blockedOwnerIds };
     if (openNow === 'true') query.isOpen = true;
     if (city) query.city = { $regex: String(city).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
     if (search) {
@@ -214,8 +216,11 @@ const rateSalon = async (req, res, next) => {
     if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
       return res.status(400).json({ success: false, message: 'Choose a whole-star rating from 1 to 5.' });
     }
-    const salon = await Salon.findOne({ _id: req.params.id, isApproved: true, isActive: true }).select('_id');
+    const salon = await Salon.findOne({ _id: req.params.id, isApproved: true, isActive: true }).select('_id ownerId');
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
+    if (salon.ownerId && await User.exists({ _id: salon.ownerId, role: 'owner', isActive: false })) {
+      return res.status(404).json({ success: false, message: 'Salon not found.' });
+    }
 
     await Rating.findOneAndUpdate(
       { salonId: salon._id, userId: req.user.id },
@@ -248,7 +253,11 @@ const getSalonById = async (req, res, next) => {
     }
     const salon = await Salon.findOne({ _id: req.params.id, isApproved: true, isActive: true });
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
-    return res.json({ success: true, salon });
+    if (salon.ownerId && await User.exists({ _id: salon.ownerId, role: 'owner', isActive: false })) {
+      return res.status(404).json({ success: false, message: 'Salon not found.' });
+    }
+    const publicSalon = salon.toObject();
+    return res.json({ success: true, salon: publicSalon });
   } catch (error) {
     return next(error);
   }
