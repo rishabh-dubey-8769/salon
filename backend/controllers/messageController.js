@@ -1,47 +1,192 @@
 const mongoose = require('mongoose');
 const Booking = require('../models/booking');
+const Conversation = require('../models/conversation');
 const Salon = require('../models/salon');
-const sendMessageEmail = require('../utils/sendMessageEmail');
+const User = require('../models/user');
 
-const validateMessage = (value) => (
-  typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 2000
-);
+const participantFields = 'name email role uid contactPhone phone profileImage isActive';
+const validMessage = (value) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 2000;
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-const getSender = (user) => ({
-  name: user.name,
-  email: user.email,
-  role: user.role,
-});
+const getParticipantKey = (firstId, secondId) => [firstId.toString(), secondId.toString()].sort().join(':');
+const presentReplyTo = (replyTo) => replyTo?.messageId
+  ? {
+    messageId: replyTo.messageId.toString(),
+    senderId: replyTo.senderId.toString(),
+    text: replyTo.text,
+    createdAt: replyTo.createdAt,
+  }
+  : null;
+
+const getOrCreateConversation = async (firstId, secondId) => {
+  const participantIds = [firstId, secondId].sort((left, right) => left.toString().localeCompare(right.toString()));
+  const participantKey = getParticipantKey(firstId, secondId);
+  try {
+    return await Conversation.findOneAndUpdate(
+      { participantKey },
+      { $setOnInsert: { participantIds, participantKey, messages: [] } },
+      { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+    );
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+    return Conversation.findOne({ participantKey });
+  }
+};
+
+const appendMessage = async (conversation, senderId, recipientId, text, replyToMessage = null) => {
+  const message = {
+    senderId,
+    recipientId,
+    text: text.trim(),
+    createdAt: new Date(),
+    readAt: null,
+  };
+  if (replyToMessage) {
+    message.replyTo = {
+      messageId: replyToMessage._id,
+      senderId: replyToMessage.senderId,
+      text: replyToMessage.text,
+      createdAt: replyToMessage.createdAt,
+    };
+  }
+  const updated = await Conversation.findOneAndUpdate(
+    { _id: conversation._id, participantIds: { $all: [senderId, recipientId] } },
+    {
+      $push: { messages: { $each: [message], $slice: -10 } },
+      $set: {
+        lastMessage: message.text,
+        lastMessageAt: message.createdAt,
+        lastMessageSenderId: senderId,
+      },
+    },
+    { new: true, runValidators: true }
+  );
+  if (!updated) throw new Error('The conversation could not be updated. Please try again.');
+  return updated.messages[updated.messages.length - 1];
+};
+
+const getUnreadCount = async (userId, adminIds) => {
+  const participantFilter = adminIds
+    ? { $all: [userId], $in: adminIds }
+    : userId;
+  const [result] = await Conversation.aggregate([
+    {
+      $match: {
+        participantIds: participantFilter,
+        messages: { $elemMatch: { recipientId: userId, readAt: null } },
+      },
+    },
+    { $count: 'count' },
+  ]);
+  return result?.count || 0;
+};
+
+const presentConversation = (conversation, userId, viewerRole) => {
+  const counterpart = conversation.participantIds.find((participant) => {
+    const participantId = participant?._id || participant;
+    return participantId && participantId.toString() !== userId.toString();
+  });
+  let visibleParticipant = null;
+  if (counterpart?._id) {
+    const {
+      _id,
+      name,
+      role,
+      profileImage,
+      email,
+      uid,
+      contactPhone,
+      phone,
+      isActive,
+      ownerBlockedSalonIds,
+    } = counterpart;
+    visibleParticipant = { _id, name, role, profileImage };
+    if (email) visibleParticipant.email = email;
+    if (viewerRole === 'admin') {
+      if (uid) visibleParticipant.uid = uid;
+      if (contactPhone || phone) visibleParticipant.contactPhone = contactPhone || phone;
+      visibleParticipant.isActive = isActive;
+    } else if (viewerRole === 'user' && role === 'owner' && (contactPhone || phone)) {
+      visibleParticipant.contactPhone = contactPhone || phone;
+    }
+    if (viewerRole === 'owner' && role === 'user') {
+      visibleParticipant.ownerBlockedSalonIds = ownerBlockedSalonIds || [];
+    }
+  }
+  const messages = conversation.messages.map((message) => ({
+    id: message._id.toString(),
+    senderId: message.senderId.toString(),
+    recipientId: message.recipientId.toString(),
+    text: message.text,
+    replyTo: presentReplyTo(message.replyTo),
+    createdAt: message.createdAt,
+    readAt: message.readAt,
+  }));
+  return {
+    id: conversation._id.toString(),
+    participant: visibleParticipant,
+    messages,
+    lastMessage: conversation.lastMessage || '',
+    lastMessageAt: conversation.lastMessageAt || conversation.updatedAt,
+    lastMessageSenderId: conversation.lastMessageSenderId?.toString() || '',
+    unreadCount: messages.filter((message) => message.recipientId === userId.toString() && !message.readAt).length,
+  };
+};
+
+const sendTo = async (req, res, next, recipient) => {
+  try {
+    if (!validMessage(req.body.message)) {
+      return res.status(400).json({ success: false, message: 'Write a message of 1 to 2000 characters.' });
+    }
+    if (!recipient || (!recipient.isActive && req.user.role !== 'admin')) {
+      return res.status(404).json({ success: false, message: 'The other account is unavailable.' });
+    }
+    if (!req.user.isActive && recipient.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Restricted accounts can only contact the administrator.' });
+    }
+    if (recipient._id.equals(req.user._id)) {
+      return res.status(400).json({ success: false, message: 'You cannot message yourself.' });
+    }
+
+    const conversation = await getOrCreateConversation(req.user._id, recipient._id);
+    const message = await appendMessage(conversation, req.user._id, recipient._id, req.body.message);
+    return res.status(201).json({
+      success: true,
+      message: 'Message sent.',
+      conversationId: conversation._id.toString(),
+      sentMessage: {
+        id: message._id.toString(),
+        senderId: req.user._id.toString(),
+        recipientId: recipient._id.toString(),
+        text: message.text,
+        replyTo: presentReplyTo(message.replyTo),
+        createdAt: message.createdAt,
+        readAt: null,
+      },
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
 
 const messageSalonOwner = async (req, res, next) => {
   try {
+    if (req.user.role !== 'user') {
+      return res.status(403).json({ success: false, message: 'Only customers can message a salon from its booking panel.' });
+    }
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({ success: false, message: 'Invalid salon.' });
     }
-    if (!validateMessage(req.body.message)) {
-      return res.status(400).json({ success: false, message: 'Write a message of 1 to 2000 characters.' });
-    }
-
     const salon = await Salon.findOne({
       _id: req.params.id,
       isApproved: true,
       isActive: true,
-    }).populate('ownerId', 'name email');
+    }).select('+blockedCustomerIds').populate('ownerId', '_id isActive');
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
-    if (salon.ownerId?._id.equals(req.user._id)) {
-      return res.status(400).json({ success: false, message: 'You cannot message yourself as the salon owner.' });
+    if (salon.blockedCustomerIds.some((customerId) => customerId.equals(req.user._id))) {
+      return res.status(403).json({ success: false, message: 'This salon has blocked messaging from your account.' });
     }
-    if (!salon.ownerId?.email) {
-      return res.status(409).json({ success: false, message: 'This salon does not have a registered owner email for messages.' });
-    }
-
-    await sendMessageEmail({
-      to: salon.ownerId.email,
-      sender: getSender(req.user),
-      message: req.body.message.trim(),
-      context: salon.name,
-    });
-    return res.json({ success: true, message: 'Your message was sent to the salon owner.' });
+    return sendTo(req, res, next, salon.ownerId);
   } catch (error) {
     return next(error);
   }
@@ -49,37 +194,292 @@ const messageSalonOwner = async (req, res, next) => {
 
 const messageBookingCustomer = async (req, res, next) => {
   try {
+    if (!['owner', 'admin'].includes(req.user.role)) {
+      return res.status(403).json({ success: false, message: 'Only the salon owner or admin can message this booking customer.' });
+    }
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({ success: false, message: 'Invalid booking.' });
     }
-    if (!validateMessage(req.body.message)) {
-      return res.status(400).json({ success: false, message: 'Write a message of 1 to 2000 characters.' });
-    }
-
     const booking = await Booking.findById(req.params.id)
-      .populate('userId', 'name email role')
-      .populate('salonId', 'name ownerId');
+      .populate('userId', '_id isActive')
+      .populate('salonId', 'ownerId');
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found.' });
 
-    const isOwningSalon = req.user.role === 'owner' &&
-      booking.salonId?.ownerId?.equals(req.user._id);
+    const isOwningSalon = req.user.role === 'owner' && booking.salonId?.ownerId?.equals(req.user._id);
     if (!isOwningSalon && req.user.role !== 'admin') {
       return res.status(403).json({ success: false, message: 'You cannot message this booking customer.' });
     }
-    if (!booking.userId?.email) {
-      return res.status(409).json({ success: false, message: 'This customer does not have a registered email for messages.' });
+    if (req.user.role === 'owner') {
+      const salon = await Salon.findById(booking.salonId._id).select('+blockedCustomerIds');
+      if (salon?.blockedCustomerIds.some((customerId) => customerId.equals(booking.userId._id))) {
+        return res.status(403).json({ success: false, message: 'This customer is blocked from messaging your salon.' });
+      }
     }
-
-    await sendMessageEmail({
-      to: booking.userId.email,
-      sender: getSender(req.user),
-      message: req.body.message.trim(),
-      context: booking.salonId?.name || 'your salon booking',
-    });
-    return res.json({ success: true, message: 'Your message was sent to the customer.' });
+    return sendTo(req, res, next, booking.userId);
   } catch (error) {
     return next(error);
   }
 };
 
-module.exports = { messageSalonOwner, messageBookingCustomer };
+const startAdminConversation = async (req, res, next) => {
+  try {
+    const admin = await User.findOne({ role: 'admin', isActive: true }).select('_id role');
+    if (!admin) return res.status(503).json({ success: false, message: 'Admin messaging is currently unavailable.' });
+    if (req.body.message) return sendTo(req, res, next, admin);
+    const conversation = await getOrCreateConversation(req.user._id, admin._id);
+    return res.json({ success: true, conversationId: conversation._id.toString() });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const startConversation = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.body.recipientId)) {
+      return res.status(400).json({ success: false, message: 'Choose a valid account.' });
+    }
+    const allowedRoles = req.user.role === 'admin'
+      ? ['user', 'owner']
+      : req.user.role === 'user'
+        ? ['owner', 'admin']
+        : req.user.role === 'owner'
+          ? ['user', 'admin']
+          : [];
+    if (!allowedRoles.length) {
+      return res.status(403).json({ success: false, message: 'You cannot start this conversation.' });
+    }
+    const recipientQuery = {
+      _id: req.body.recipientId,
+      role: { $in: allowedRoles },
+    };
+    if (req.user.role !== 'admin') recipientQuery.isActive = true;
+    const recipient = await User.findOne(recipientQuery).select('_id isActive role');
+    return sendTo(req, res, next, recipient);
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const listRecipients = async (req, res, next) => {
+  try {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 80) : '';
+    const allowedRoles = req.user.role === 'admin'
+      ? ['user', 'owner']
+      : req.user.role === 'user'
+        ? ['owner', 'admin']
+        : req.user.role === 'owner'
+          ? ['user', 'admin']
+          : [];
+    const filter = {
+      _id: { $ne: req.user._id },
+      role: { $in: allowedRoles },
+    };
+    if (req.user.role !== 'admin') filter.isActive = true;
+    if (search) {
+      const matcher = new RegExp(escapeRegex(search), 'i');
+      filter.$or = [{ name: matcher }, { uid: matcher }];
+      if (req.user.role === 'admin') {
+        filter.$or.push({ email: matcher }, { contactPhone: matcher }, { phone: matcher });
+        const phoneDigits = search.replace(/\D/g, '');
+        if (phoneDigits.length >= 4) {
+          const digitsMatcher = new RegExp(escapeRegex(phoneDigits), 'i');
+          filter.$or.push({ contactPhone: digitsMatcher }, { phone: digitsMatcher });
+        }
+      }
+    }
+    const fields = req.user.role === 'admin'
+      ? 'name email role uid contactPhone phone profileImage isActive'
+      : 'name role profileImage';
+    const recipients = await User.find(filter)
+      .select(fields)
+      .sort({ name: 1, _id: 1 })
+      .limit(40)
+      .lean();
+    if (req.user.role === 'owner') {
+      const ownerSalons = await Salon.find({ ownerId: req.user._id })
+        .select('+blockedCustomerIds')
+        .lean();
+      const blockedByCustomer = new Map();
+      for (const salon of ownerSalons) {
+        for (const customerId of salon.blockedCustomerIds) {
+          const key = customerId.toString();
+          blockedByCustomer.set(key, [...(blockedByCustomer.get(key) || []), salon._id.toString()]);
+        }
+      }
+      return res.json({
+        success: true,
+        recipients: recipients.map((recipient) => ({
+          ...recipient,
+          ownerBlockedSalonIds: blockedByCustomer.get(recipient._id.toString()) || [],
+        })),
+      });
+    }
+    return res.json({ success: true, recipients });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const getInbox = async (req, res, next) => {
+  try {
+    const page = req.query.page === undefined ? 1 : Number(req.query.page);
+    const limit = req.query.limit === undefined ? 10 : Number(req.query.limit);
+    if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 50) {
+      return res.status(400).json({ success: false, message: 'Page must be a positive integer and limit must be between 1 and 50.' });
+    }
+    const filter = { participantIds: req.user._id };
+    if (req.user.isActive === false) {
+      const admins = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
+      filter.participantIds = {
+        $all: [req.user._id],
+        $in: admins.map((admin) => admin._id),
+      };
+    }
+    const total = await Conversation.countDocuments(filter);
+    const pages = Math.max(1, Math.ceil(total / limit));
+    const conversations = page > pages
+      ? []
+      : await Conversation.find(filter)
+        .populate('participantIds', participantFields)
+        .sort({ lastMessageAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean();
+    return res.json({
+      success: true,
+      conversations: conversations.map((conversation) => presentConversation(conversation, req.user._id, req.user.role)),
+      page,
+      pages,
+      total,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const getUnreadMessages = async (req, res, next) => {
+  try {
+    let adminIds;
+    if (req.user.isActive === false) {
+      const admins = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
+      adminIds = admins.map((admin) => admin._id);
+    }
+    return res.json({ success: true, unreadCount: await getUnreadCount(req.user._id, adminIds) });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const getConversation = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid conversation.' });
+    }
+    const filter = { _id: req.params.id, participantIds: req.user._id };
+    const conversation = await Conversation.findOne(filter);
+    if (!conversation) return res.status(404).json({ success: false, message: 'Conversation not found.' });
+    const counterpartId = conversation.participantIds.find((participantId) => !participantId.equals(req.user._id));
+    const counterpart = await User.findById(counterpartId).select('role');
+    if (!counterpart || (req.user.isActive === false && counterpart.role !== 'admin')) {
+      return res.status(404).json({ success: false, message: 'Conversation not found.' });
+    }
+
+    await Conversation.updateOne(filter, {
+      $set: { 'messages.$[message].readAt': new Date() },
+    }, {
+      arrayFilters: [{ 'message.recipientId': req.user._id, 'message.readAt': null }],
+    });
+    const updated = await Conversation.findOne(filter).populate('participantIds', participantFields).lean();
+    if (!updated) return res.status(404).json({ success: false, message: 'Conversation not found.' });
+    if (['owner', 'user'].includes(req.user.role) && ['owner', 'user'].includes(counterpart.role)) {
+      const ownerId = req.user.role === 'owner' ? req.user._id : counterpartId;
+      const customerId = req.user.role === 'user' ? req.user._id : counterpartId;
+      const blockingSalons = await Salon.find({ ownerId, blockedCustomerIds: customerId })
+        .select('_id')
+        .lean();
+      const participant = updated.participantIds.find((item) => item._id?.toString() === counterpartId.toString());
+      if (participant && req.user.role === 'owner') {
+        participant.ownerBlockedSalonIds = blockingSalons.map((salon) => salon._id.toString());
+      }
+    }
+    return res.json({ success: true, conversation: presentConversation(updated, req.user._id, req.user.role) });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const sendConversationMessage = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid conversation.' });
+    }
+    if (!validMessage(req.body.message)) {
+      return res.status(400).json({ success: false, message: 'Write a message of 1 to 2000 characters.' });
+    }
+    const conversation = await Conversation.findOne({
+      _id: req.params.id,
+      participantIds: req.user._id,
+    });
+    if (!conversation) return res.status(404).json({ success: false, message: 'Conversation not found.' });
+    const hasReplyReference = req.body.replyToMessageId !== undefined &&
+      req.body.replyToMessageId !== null &&
+      req.body.replyToMessageId !== '';
+    if (hasReplyReference && (
+      typeof req.body.replyToMessageId !== 'string' ||
+      !mongoose.isValidObjectId(req.body.replyToMessageId)
+    )) {
+      return res.status(400).json({ success: false, message: 'Choose a valid message to reply to.' });
+    }
+    const replyToMessage = hasReplyReference
+      ? conversation.messages.find((item) => item._id.toString() === req.body.replyToMessageId.toLowerCase())
+      : null;
+    if (hasReplyReference && !replyToMessage) {
+      return res.status(400).json({ success: false, message: 'That message is no longer available to reply to.' });
+    }
+    const recipientId = conversation.participantIds.find((id) => !id.equals(req.user._id));
+    const recipient = await User.findById(recipientId).select('_id isActive role');
+    if (!recipient) return res.status(404).json({ success: false, message: 'The other account is unavailable.' });
+    if ((req.user.isActive === false && recipient.role !== 'admin') ||
+      (!recipient.isActive && req.user.role !== 'admin')) {
+      return res.status(404).json({ success: false, message: 'The other account is unavailable.' });
+    }
+    const allowedRoles = req.user.role === 'admin'
+      ? ['user', 'owner']
+      : req.user.role === 'user'
+        ? ['owner', 'admin']
+        : req.user.role === 'owner'
+          ? ['user', 'admin']
+          : [];
+    if (!allowedRoles.includes(recipient.role)) {
+      return res.status(403).json({ success: false, message: 'You cannot message this account.' });
+    }
+    const message = await appendMessage(conversation, req.user._id, recipient._id, req.body.message, replyToMessage);
+    return res.status(201).json({
+      success: true,
+      message: 'Message sent.',
+      sentMessage: {
+        id: message._id.toString(),
+        senderId: req.user._id.toString(),
+        recipientId: recipient._id.toString(),
+        text: message.text,
+        replyTo: presentReplyTo(message.replyTo),
+        createdAt: message.createdAt,
+        readAt: null,
+      },
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+module.exports = {
+  messageSalonOwner,
+  messageBookingCustomer,
+  startAdminConversation,
+  startConversation,
+  getInbox,
+  getUnreadMessages,
+  getConversation,
+  sendConversationMessage,
+  listRecipients,
+};
