@@ -304,12 +304,16 @@ test('admin search matches partial text without case sensitivity', () => {
 test('account UIDs have role prefixes, numeric suffixes, and a database uniqueness constraint', () => {
   const customerUids = Array.from({ length: 100 }, () => generateAccountUid('user'));
   const ownerUids = Array.from({ length: 100 }, () => generateAccountUid('owner'));
+  const adminUids = Array.from({ length: 100 }, () => generateAccountUid('admin'));
   assert.ok(customerUids.every((uid) => /^C\d{24}$/.test(uid)));
   assert.ok(ownerUids.every((uid) => /^S\d{24}$/.test(uid)));
-  assert.equal(new Set([...customerUids, ...ownerUids]).size, 200);
+  assert.ok(adminUids.every((uid) => /^A\d{24}$/.test(uid)));
+  assert.equal(new Set([...customerUids, ...ownerUids, ...adminUids]).size, 300);
   const validUidUser = new User({ name: 'Test User', role: 'user', uid: 'C123456789012345678901234' });
   const invalidUidUser = new User({ name: 'Test User', role: 'user', uid: 'X123456789012345678901234' });
+  const validUidAdmin = new User({ name: 'Test Admin', role: 'admin', uid: 'A123456789012345678901234' });
   assert.equal(validUidUser.validateSync()?.errors.uid, undefined);
+  assert.equal(validUidAdmin.validateSync()?.errors.uid, undefined);
   assert.ok(invalidUidUser.validateSync()?.errors.uid);
   assert.ok(User.schema.indexes().some(([fields, options]) =>
     fields.uid === 1 && options.unique && options.sparse

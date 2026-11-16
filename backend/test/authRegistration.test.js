@@ -2,7 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const User = require('../models/user');
 const Otp = require('../models/otp');
-const { registerUser } = require('../controllers/authController');
+const { generateAccountUid } = require('../utils/accountUid');
+const { me, registerUser } = require('../controllers/authController');
 
 const createResponse = () => ({
   statusCode: 200,
@@ -24,6 +25,20 @@ const invoke = async (body) => {
   assert.equal(forwardedError, undefined);
   return response;
 };
+
+test('authenticated account responses include the immutable UID', () => {
+  const user = new User({
+    name: 'Test User',
+    role: 'user',
+    uid: 'C123456789012345678901234',
+  });
+  const response = createResponse();
+
+  me({ user }, response);
+
+  assert.equal(response.body.user.uid, 'C123456789012345678901234');
+  assert.equal(Object.hasOwn(response.body.user, 'passwordHash'), false);
+});
 
 test('registration requires a valid mobile contact number for customers and salon owners', async () => {
   for (const accountType of ['user', 'owner']) {
@@ -54,7 +69,7 @@ test('registration stores a normalized mobile number without verifying it by OTP
   User.exists = async () => false;
   User.create = async (account) => {
     createdAccounts.push(account);
-    return { id: `test-${account.role}`, ...account };
+    return { id: `test-${account.role}`, ...account, uid: generateAccountUid(account.role) };
   };
   Otp.findOneAndDelete = async (filter) => {
     verifiedContacts.push(filter.contact);
@@ -73,6 +88,8 @@ test('registration stores a normalized mobile number without verifying it by OTP
       });
       assert.equal(response.statusCode, 201);
       assert.equal(response.body.user.role, accountType);
+      assert.match(response.body.user.uid, accountType === 'owner' ? /^S\d{24}$/ : /^C\d{24}$/);
+      assert.equal(Object.hasOwn(response.body.user, 'passwordHash'), false);
     }
 
     assert.deepEqual(createdAccounts.map(({ contactPhone }) => contactPhone), [

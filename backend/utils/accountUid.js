@@ -1,10 +1,11 @@
 const crypto = require('node:crypto');
 
 const generateAccountUid = (role) => {
-  if (!['user', 'owner'].includes(role)) {
-    throw new Error('Account UIDs can only be generated for customers and salon owners.');
+  const prefixes = { user: 'C', owner: 'S', admin: 'A' };
+  const prefix = prefixes[role];
+  if (!prefix) {
+    throw new Error('Account UIDs can only be generated for customers, salon owners, and administrators.');
   }
-  const prefix = role === 'owner' ? 'S' : 'C';
   const digits = Array.from({ length: 24 }, () => crypto.randomInt(0, 10)).join('');
   return `${prefix}${digits}`;
 };

@@ -1,5 +1,6 @@
 const User = require('../models/user');
 const { hashPassword } = require('./password');
+const { generateAccountUid } = require('./accountUid');
 
 const ensureAdmin = async () => {
   const email = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
@@ -31,6 +32,7 @@ const ensureAdmin = async () => {
     email,
     passwordHash: await hashPassword(password),
     role: 'admin',
+    uid: generateAccountUid('admin'),
   };
   try {
     user = await User.findOneAndUpdate(

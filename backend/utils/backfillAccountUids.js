@@ -5,7 +5,7 @@ const backfillAccountUids = async () => {
   await User.init();
   await User.collection.createIndex({ uid: 1 }, { unique: true, sparse: true, name: 'uid_1' });
   const cursor = User.find({
-    role: { $in: ['user', 'owner'] },
+    role: { $in: ['user', 'owner', 'admin'] },
     $or: [{ uid: { $exists: false } }, { uid: null }, { uid: '' }],
   }).select('_id role').lean().cursor({ batchSize: 500 });
   let batch = [];
