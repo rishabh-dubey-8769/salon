@@ -62,6 +62,18 @@ const sendRejectionEmail = async (booking, salon, customer) => {
 };
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const redactBookingContactFields = (booking, role) => {
+  const result = typeof booking?.toObject === 'function' ? booking.toObject() : { ...booking };
+  if (role !== 'admin') {
+    if (result.salonSnapshot) delete result.salonSnapshot.phone;
+    if (result.salonId && typeof result.salonId === 'object') delete result.salonId.phone;
+  }
+  if (role === 'owner' && result.userId && typeof result.userId === 'object') {
+    delete result.userId.phone;
+    delete result.userId.contactPhone;
+  }
+  return result;
+};
 const releaseBookingSlot = (userId, creditToRestore = 0) => User.updateOne(
   { _id: userId, activeBookingCount: { $gt: 0 } },
   { $inc: { activeBookingCount: -1, walletCredits: creditToRestore } }
@@ -92,6 +104,9 @@ const createBooking = async (req, res, next) => {
     const salon = await Salon.findOne({ _id: salonId, isApproved: true, isActive: true, isOpen: true, queuePaused: false })
       .select('+blockedCustomerIds');
     if (!salon) return res.status(400).json({ success: false, message: 'This salon is closed or not accepting online bookings.' });
+    if (salon.ownerId && await User.exists({ _id: salon.ownerId, role: 'owner', isActive: false })) {
+      return res.status(400).json({ success: false, message: 'This salon is unavailable.' });
+    }
     if (salon.blockedCustomerIds.some((customerId) => customerId.equals(req.user._id))) {
       return res.status(403).json({ success: false, message: 'This salon is not accepting new bookings from your account.' });
     }
@@ -124,7 +139,6 @@ const createBooking = async (req, res, next) => {
         name: salon.name,
         city: salon.city,
         address: salon.address,
-        phone: salon.phone,
       },
       services: chosenServices.map((service) => ({
         name: service.name,
@@ -196,7 +210,7 @@ const submitUpiReference = async (req, res, next) => {
       message: booking.paymentStatus === 'paid'
         ? 'Reference added to the booking. The administrator had already confirmed the payment.'
         : 'Reference submitted. Your booking stays pending until an administrator verifies the payment in the bank account.',
-      booking,
+      booking: redactBookingContactFields(booking, req.user.role),
     });
   } catch (error) {
     if (error.code === 11000) {
@@ -252,7 +266,11 @@ const verifyBookingPayment = async (req, res, next) => {
     }
     const queue = await refreshWaitEstimates(confirmedBooking.salonId);
     const queuedBooking = queue.find((item) => item.id === confirmedBooking.id);
-    return res.json({ success: true, message: 'Booking confirmed.', booking: queuedBooking || confirmedBooking });
+    return res.json({
+      success: true,
+      message: 'Booking confirmed.',
+      booking: redactBookingContactFields(queuedBooking || confirmedBooking, req.user.role),
+    });
   } catch (error) {
     return next(error);
   }
@@ -324,7 +342,7 @@ const getUserBookings = async (req, res, next) => {
         })
         : null;
       return {
-        ...booking.toJSON(),
+        ...redactBookingContactFields(booking, req.user.role),
         userUid: req.user.uid,
         ...(upiPayment ? { upiPayment } : {}),
         ...(current ? {
@@ -445,7 +463,10 @@ const getBookingHistory = async (req, res, next) => {
       .skip((page - 1) * limit)
       .limit(limit);
     if (!isCustomer) {
-      bookingsQuery = bookingsQuery.populate('userId', 'uid name email phone contactPhone');
+      const customerFields = req.user.role === 'admin'
+        ? 'uid name email phone contactPhone'
+        : 'uid name email';
+      bookingsQuery = bookingsQuery.populate('userId', customerFields);
     }
     if (req.user.role === 'admin') {
       bookingsQuery = bookingsQuery.populate({ path: 'salonId', select: 'name city address ownerId', populate: { path: 'ownerId', select: 'uid name email' } });
@@ -457,7 +478,7 @@ const getBookingHistory = async (req, res, next) => {
     return res.json({
       success: true,
       bookings: bookings.map((booking) => ({
-        ...booking,
+        ...redactBookingContactFields(booking, req.user.role),
         ...(isCustomer ? { userUid: req.user.uid } : {}),
         ...(req.user.role === 'owner' ? { ownerUid: req.user.uid } : {}),
       })),
@@ -481,13 +502,13 @@ const getSalonQueue = async (req, res, next) => {
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
     const queue = await refreshWaitEstimates(salon._id);
     const bookings = await Booking.find({ salonId: salon._id })
-      .populate('userId', 'name email contactPhone uid')
+      .populate('userId', 'name email uid')
       .sort({ createdAt: -1 })
       .limit(100)
       .lean();
     const blockedCustomerIds = new Set(salon.blockedCustomerIds.map((id) => id.toString()));
     const blockedCustomers = await User.find({ _id: { $in: [...blockedCustomerIds] }, role: 'user' })
-      .select('name email contactPhone uid')
+      .select('name email uid')
       .lean();
     return res.json({
       success: true,
@@ -498,11 +519,11 @@ const getSalonQueue = async (req, res, next) => {
         id: customer._id.toString(),
       })),
       queue: queue.map((booking) => ({
-        ...booking,
+        ...redactBookingContactFields(booking, req.user.role),
         customerBlocked: blockedCustomerIds.has(booking.user?._id?.toString()),
       })),
       bookings: bookings.map((booking) => ({
-        ...booking,
+        ...redactBookingContactFields(booking, req.user.role),
         customerBlocked: blockedCustomerIds.has(booking.userId?._id?.toString()),
       })),
       accountUid: req.user.uid,
@@ -577,22 +598,26 @@ const updateQueueBooking = async (req, res, next) => {
         const email = await sendRejectionEmail(updatedBooking, salon, customer);
         return res.json({
           success: true,
-          booking: updatedBooking,
-          queue,
+          booking: redactBookingContactFields(updatedBooking, req.user.role),
+          queue: queue.map((item) => redactBookingContactFields(item, req.user.role)),
           emailSent: email.sent,
           ...(email.warning ? { warning: email.warning } : {}),
         });
       } catch {
         return res.json({
           success: true,
-          booking: updatedBooking,
-          queue,
+          booking: redactBookingContactFields(updatedBooking, req.user.role),
+          queue: queue.map((item) => redactBookingContactFields(item, req.user.role)),
           emailSent: false,
           warning: 'The booking was rejected, but the customer email could not be sent. Check the email settings and retry from booking history.',
         });
       }
     }
-    return res.json({ success: true, booking: updatedBooking, queue });
+    return res.json({
+      success: true,
+      booking: redactBookingContactFields(updatedBooking, req.user.role),
+      queue: queue.map((item) => redactBookingContactFields(item, req.user.role)),
+    });
   } catch (error) {
     return next(error);
   }

@@ -8,6 +8,8 @@ const { queueForSalon, refreshWaitEstimates } = require('../utils/queue');
 const { buildReport, asCsv } = require('../utils/report');
 const { normalizeSearchText, containsSearchText: textIncludesSearch } = require('../utils/searchText');
 const { createAccount } = require('../utils/accountUid');
+const { createBookingNotification } = require('../utils/bookingNotifications');
+const Notification = require('../models/notification');
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const isNumericInput = (value) =>
@@ -160,6 +162,7 @@ const updateCustomer = async (req, res, next) => {
     if (req.params.id === req.user.id) return res.status(403).json({ success: false, message: 'You cannot edit or block your own admin account here.' });
     const customer = await User.findById(req.params.id);
     if (!customer || customer.role === 'admin') return res.status(404).json({ success: false, message: 'Customer not found.' });
+    const wasActive = customer.isActive !== false;
 
     const { name, email, phone, contactPhone, gender, dateOfBirth, location, role, isActive } = req.body;
     if (Object.hasOwn(req.body, 'name')) {
@@ -217,6 +220,15 @@ const updateCustomer = async (req, res, next) => {
       customer.isActive = isActive;
     }
     await customer.save();
+    if (wasActive && customer.isActive === false) {
+      await Notification.create({
+        userId: customer._id,
+        type: 'account_blocked',
+        title: 'Account access restricted',
+        message: 'Your account has been blocked by an administrator. You can contact the administrator from Messages for assistance.',
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      });
+    }
     return res.json({ success: true, message: 'Customer details updated.', customer: customer.toObject() });
   } catch (error) {
     return next(error);
@@ -607,7 +619,30 @@ const confirmManagedBookingPayment = async (req, res, next) => {
         message: 'This booking is not awaiting UPI payment confirmation.',
       });
     }
-    await refreshWaitEstimates(booking.salonId);
+    const queue = await refreshWaitEstimates(booking.salonId);
+    const queuedBooking = queue.find((item) => item.id === booking._id.toString());
+    const salon = await Salon.findById(booking.salonId)
+      .select('_id name address city lat lng ownerId')
+      .populate('ownerId', 'email contactPhone phone')
+      .lean();
+    const queueSummary = queuedBooking?.queuePosition
+      ? `You are number ${queuedBooking.queuePosition} in the queue with ${Math.max(0, queuedBooking.queuePosition - 1)} people ahead.`
+      : 'Your queue position will update when your appointment time is due.';
+    const waitMinutes = queuedBooking?.estimatedWaitMinutes;
+    const waitSummary = Number.isFinite(waitMinutes)
+      ? waitMinutes > 0 ? ` Estimated wait: about ${waitMinutes} minute${waitMinutes === 1 ? '' : 's'}.` : ' Your turn is coming up now.'
+      : '';
+    const services = booking.services.map((service) => service.name).join(', ');
+    await createBookingNotification({
+      booking,
+      salon,
+      type: 'booking_confirmed',
+      title: 'Your booking is confirmed',
+      message: `Payment is confirmed for ${salon?.name || booking.salonSnapshot?.name || 'your salon'}${services ? ` (${services})` : ''}. ${queueSummary}${waitSummary}`,
+      queuePosition: queuedBooking?.queuePosition || undefined,
+      peopleAhead: queuedBooking ? Math.max(0, queuedBooking.queuePosition - 1) : undefined,
+      estimatedWaitMinutes: Number.isFinite(waitMinutes) ? waitMinutes : undefined,
+    });
     return res.json({
       success: true,
       message: 'Payment marked received and booking added to the queue.',
