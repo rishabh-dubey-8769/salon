@@ -307,7 +307,7 @@ function CoordinateFields({ latitude, longitude, pinCode = '', onChange, onError
       <label>Latitude<input type="number" step="any" min="-90" max="90" value={latitude} onChange={(event) => onChange('lat', event.target.value)} required={required} /></label>
       <label>Longitude<input type="number" step="any" min="-180" max="180" value={longitude} onChange={(event) => onChange('lng', event.target.value)} required={required} /></label>
       <label>Area PIN code<input type="text" inputMode="numeric" autoComplete="postal-code" value={pinCode} onChange={(event) => onChange('pinCode', event.target.value)} maxLength={20} placeholder="Enter area PIN code" /></label>
-      <button type="button" className="button button-soft current-location-button" onClick={useCurrentLocation} disabled={locating}>{locating ? 'Getting your location…' : currentLocationLabel}</button>
+      <button type="button" className="button button-soft current-location-button" onClick={useCurrentLocation} disabled={locating} aria-busy={locating}>{locating && <span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />}{locating ? 'Getting your location…' : currentLocationLabel}</button>
       <p className="fine-print">Coordinates are filled from your browser location. You can also enter them manually.</p>
     </div>
   );
@@ -659,6 +659,15 @@ function AdminNotificationBroadcast() {
   );
 }
 
+function LoadingState({ children, className = '' }) {
+  return (
+    <div className={`page-loading-state ${className}`} role="status" aria-live="polite">
+      <span className="page-loading-spinner" aria-hidden="true" />
+      <span>{children}</span>
+    </div>
+  );
+}
+
 function AnnouncementManager({ onChanged }) {
   const [announcements, setAnnouncements] = useState([]);
   const [formOpen, setFormOpen] = useState(false);
@@ -824,7 +833,7 @@ function AnnouncementManager({ onChanged }) {
 
       <div className="admin-announcement-list">
         <h3>Scheduled and published messages</h3>
-        {loading && <p className="muted">Loading messages…</p>}
+        {loading && <LoadingState className="page-loading-state-compact">Loading messages…</LoadingState>}
         {!loading && !announcements.length && <p className="muted">No scheduled or active messages.</p>}
         {announcements.map((announcement) => {
           const isLive = new Date(announcement.startsAt) <= new Date();
@@ -958,7 +967,7 @@ function ServiceTimeSummary({ booking }) {
   );
 }
 
-function ProfilePage({ user, bookings, serverClockOffsetMs, onClockSync, onUserUpdated, onBack, onSignOut, onCancelBooking, onOpenUpiPayment, onAnnouncementChanged }) {
+function ProfilePage({ user, onUserUpdated, onBack, onSignOut, onAnnouncementChanged }) {
   const [name, setName] = useState(user.name || '');
   const [gender, setGender] = useState(user.gender || '');
   const [dateOfBirth, setDateOfBirth] = useState(user.dateOfBirth ? user.dateOfBirth.slice(0, 10) : '');
@@ -968,65 +977,10 @@ function ProfilePage({ user, bookings, serverClockOffsetMs, onClockSync, onUserU
   const [pinCode, setPinCode] = useState(user.location?.pinCode || '');
   const [profileImage, setProfileImage] = useState(user.profileImage || '');
   const [contactPhone, setContactPhone] = useState(user.contactPhone || '');
+  const [editingProfile, setEditingProfile] = useState(false);
   const [saving, setSaving] = useState(false);
   const [profileError, setProfileError] = useState('');
   const [profileMessage, setProfileMessage] = useState('');
-  const [historyBookings, setHistoryBookings] = useState(bookings.slice(0, LIST_PAGE_SIZE));
-  const [historyPage, setHistoryPage] = useState(1);
-  const [historyPages, setHistoryPages] = useState(1);
-  const [historyLoading, setHistoryLoading] = useState(true);
-  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
-  const historyRequestId = useRef(0);
-
-  useEffect(() => {
-    const requestId = ++historyRequestId.current;
-    setHistoryLoading(true);
-    api(`/api/bookings/my-bookings?page=1&limit=${LIST_PAGE_SIZE}`)
-      .then((result) => {
-        if (requestId !== historyRequestId.current) return;
-        if (!Array.isArray(result.bookings)) throw new Error('The server returned an invalid booking history.');
-        if (Number.isFinite(result.serverClockOffsetMs)) onClockSync(result.serverClockOffsetMs);
-        setHistoryBookings(result.bookings);
-        setHistoryPage(1);
-        setHistoryPages(result.pages || 1);
-        setProfileError('');
-      })
-      .catch((requestError) => {
-        if (requestId === historyRequestId.current) setProfileError(requestError.message);
-      })
-      .finally(() => {
-        if (requestId === historyRequestId.current) setHistoryLoading(false);
-      });
-    return () => { historyRequestId.current += 1; };
-  }, [user.id, onClockSync]);
-
-  useEffect(() => {
-    setHistoryBookings((current) => current.map((booking) =>
-      bookings.find((item) => item.id === booking.id) || booking
-    ));
-  }, [bookings]);
-
-  const loadMoreHistory = async () => {
-    if (historyLoadingMore || historyPage >= historyPages) return;
-    const nextPage = historyPage + 1;
-    setHistoryLoadingMore(true);
-    try {
-      const result = await api(`/api/bookings/my-bookings?page=${nextPage}&limit=${LIST_PAGE_SIZE}`);
-      if (!Array.isArray(result.bookings)) throw new Error('The server returned an invalid booking history.');
-      if (Number.isFinite(result.serverClockOffsetMs)) onClockSync(result.serverClockOffsetMs);
-      setHistoryBookings((current) => [
-        ...current,
-        ...result.bookings.filter((booking) => !current.some((item) => item.id === booking.id)),
-      ]);
-      setHistoryPage(result.page || nextPage);
-      setHistoryPages(result.pages || 1);
-    } catch (requestError) {
-      setProfileError(requestError.message);
-    } finally {
-      setHistoryLoadingMore(false);
-    }
-  };
-
   const chooseImage = async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -1068,11 +1022,27 @@ function ProfilePage({ user, bookings, serverClockOffsetMs, onClockSync, onUserU
       });
       onUserUpdated(result.user);
       setProfileMessage('Your profile has been saved.');
+      setEditingProfile(false);
     } catch (error) {
       setProfileError(error.message);
     } finally {
       setSaving(false);
     }
+  };
+
+  const cancelProfileEdit = () => {
+    setName(user.name || '');
+    setGender(user.gender || '');
+    setDateOfBirth(user.dateOfBirth ? user.dateOfBirth.slice(0, 10) : '');
+    setLocationLabel(user.location?.label || '');
+    setLatitude(user.location?.lat ?? '');
+    setLongitude(user.location?.lng ?? '');
+    setPinCode(user.location?.pinCode || '');
+    setProfileImage(user.profileImage || '');
+    setContactPhone(user.contactPhone || '');
+    setProfileError('');
+    setProfileMessage('');
+    setEditingProfile(false);
   };
 
   return (
@@ -1087,65 +1057,94 @@ function ProfilePage({ user, bookings, serverClockOffsetMs, onClockSync, onUserU
 
       {user.role === 'admin' && <AnnouncementManager onChanged={onAnnouncementChanged} />}
 
-      <form className="profile-details panel-box" onSubmit={saveProfile}>
+      <section className="profile-details panel-box">
+        <div className="profile-details-heading">
+          <h2>Details</h2>
+          {!editingProfile && <button
+            className="profile-edit-button"
+            type="button"
+            aria-label="Edit profile details"
+            title="Edit profile details"
+            onClick={() => {
+              setProfileError('');
+              setProfileMessage('');
+              setEditingProfile(true);
+            }}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" /></svg>
+          </button>}
+        </div>
         <div className="profile-photo-row">
           <div className="profile-photo profile-photo-large">
             {profileImage ? <img src={profileImage} alt={`${name || 'Your'} profile`} /> : <span>{getInitials(name)}</span>}
           </div>
           <div className="profile-photo-actions">
             <strong>Profile photo</strong>
-            <small>Your photo is shown as a circle. Square and rectangular images both work.</small>
-            <div className="profile-photo-buttons">
-              <label className="button button-soft upload-photo">Upload photo<input type="file" accept="image/png,image/jpeg,image/webp" onChange={chooseImage} /></label>
-              {profileImage && <button className="text-button danger-text" type="button" onClick={() => setProfileImage('')}>Remove photo</button>}
-            </div>
+            {editingProfile ? <>
+              <small>Your photo is shown as a circle. Square and rectangular images both work.</small>
+              <div className="profile-photo-buttons">
+                <label className="button button-soft upload-photo">Upload photo<input type="file" accept="image/png,image/jpeg,image/webp" onChange={chooseImage} /></label>
+                {profileImage && <button className="text-button danger-text" type="button" onClick={() => setProfileImage('')}>Remove photo</button>}
+              </div>
+            </> : <small>Saved profile photo</small>}
           </div>
         </div>
 
-        <div className="profile-form-grid">
-          <label>Full name<input autoComplete="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={80} required /></label>
-          <label>Mobile number (optional)<input type="tel" inputMode="tel" autoComplete="tel" value={contactPhone} onChange={(event) => setContactPhone(event.target.value)} placeholder="+91 98765 43210" maxLength={24} required /><small className="profile-field-hint">Required so the salon can contact you about your booking. No OTP verification needed.</small></label>
-          <label>Gender (optional)<select value={gender} onChange={(event) => setGender(event.target.value)}><option value="">(Select)</option><option value="Male">Male</option><option value="Female">Female</option><option value="Others">Others</option></select></label>
-          <label>Date of birth<input type="date" value={dateOfBirth} onChange={(event) => setDateOfBirth(event.target.value)} /></label>
-          <label>Location / area<input value={locationLabel} onChange={(event) => setLocationLabel(event.target.value)} maxLength={160} placeholder="Your area or address" /></label>
-          <CoordinateFields
-            latitude={latitude}
-            longitude={longitude}
-            pinCode={pinCode}
-            onChange={(field, value) => {
-              if (field === 'lat') setLatitude(value);
-              else if (field === 'lng') setLongitude(value);
-              else setPinCode(value);
-            }}
-            onError={setProfileError}
-            required={false}
-          />
-        </div>
-
-        <div className="profile-contact-details">
-          <div><span>Email</span><strong>{user.email || 'Not added'}</strong></div>
-          <div><span>Verified sign-in phone</span><strong>{user.phone || 'Not added'}</strong></div>
-          <p>The mobile number above is saved as a contact number for salons and is not OTP-verified. Your sign-in email and phone cannot be changed here.</p>
-        </div>
-        {profileError && <p className="form-error" role="alert">{profileError}</p>}
-        {profileMessage && <p className="profile-success" role="status">{profileMessage}</p>}
-        <button className="button button-primary profile-save" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save changes'}</button>
-      </form>
-
-      <section className="profile-bookings">
-        <div className="section-heading"><div><span className="eyebrow">Your visits</span><h2>Order &amp; booking history</h2></div></div>
-        <div className="booking-history">
-          {user.walletCredits > 0 && <div className="credit-banner"><span>✦</span><p>You have <strong>{money(user.walletCredits)}</strong> in SalonFlow credits. These credits remain in your account; UPI reservation advances are paid separately.</p></div>}
-          {!historyLoading && !historyBookings.length && <div className="panel-box profile-empty"><h3>No bookings yet</h3><p className="muted">Your salon bookings and order history will appear here.</p><button className="button button-soft" onClick={onBack}>Explore salons</button></div>}
-          {historyBookings.map((booking) => (
-            <article className="history-card" key={booking.id}>
-              <div><span className={`status-pill status-${booking.status}`}>{bookingStatusLabel(booking.status)}</span><h3>{booking.salonId?.name || booking.salonSnapshot?.name || 'Salon visit'}</h3><p>{booking.services.map((service) => service.name).join(' · ')}</p><ServiceTimeSummary booking={booking} />{booking.userUid && <p className="queue-position">Your UID: {booking.userUid}</p>}{booking.status === 'waiting' && booking.appointmentDate > getLocalDateString() && <p className="queue-position">Reserved for {formatAppointmentDate(booking.appointmentDate)}</p>}{booking.status === 'waiting' && (booking.appointmentDate || getLocalDateString()) <= getLocalDateString() && booking.queuePosition && <p className="queue-position">Queue #{booking.queuePosition} · about {formatWaitDuration(booking.estimatedWaitMinutes)}</p>}{booking.status === 'in_service' && <ServiceCountdown booking={booking} serverClockOffsetMs={serverClockOffsetMs} />}{booking.status === 'rejected' && booking.rejectionReason && <p className="rejection-reason-display">Reason: {booking.rejectionReason}</p>}</div>
-              <div className="history-meta"><strong>{booking.status === 'cancelled' ? `${money(booking.paymentAmount)} advance payment cancelled` : booking.paymentStatus === 'paid' ? `${money(booking.paymentAmount)} advance payment paid` : `${money(booking.paymentAmount)} advance payment pending`}</strong>{booking.paymentMethod === 'upi_manual' && <small>Service charge to pay at salon: {money(booking.total)}</small>}{booking.paymentMethod === 'upi_manual' && booking.upiReference && booking.paymentStatus === 'pending' && <small>UPI reference submitted: {booking.upiReference} · Awaiting verification</small>}{booking.paymentMethod !== 'upi_manual' && booking.paymentMode === 'token' && <small>{money(Math.max(0, booking.total - booking.paymentAmount))} balance at salon</small>}{booking.appointmentDate && <small>Appointment: {formatAppointmentDate(booking.appointmentDate)}</small>}<small>Booked: {new Date(booking.createdAt).toLocaleString()}</small>{booking.status === 'pending_payment' && booking.paymentMethod === 'upi_manual' && !booking.upiReference && booking.upiPayment && <button className="button button-soft button-small" onClick={() => onOpenUpiPayment(booking, booking.upiPayment)}>Pay ₹{booking.paymentAmount} advance</button>}{['user', 'customer'].includes(user.role) && canCustomerCancelBooking(booking) && <button className="text-button danger-text" onClick={() => onCancelBooking(booking.id)}>Cancel booking</button>}</div>
-            </article>
-          ))}
-          {historyLoading && <p className="muted inline-loading-status" role="status"><span className="inline-loading-spinner" aria-hidden="true" />Loading booking history…</p>}
-          {historyPage < historyPages && <div className="load-more-row"><button className="button button-soft button-small" type="button" onClick={loadMoreHistory} disabled={historyLoadingMore}>{historyLoadingMore ? 'Loading…' : 'Load 10 more'}</button></div>}
-        </div>
+        {editingProfile ? (
+          <form className="profile-edit-form" onSubmit={saveProfile}>
+            <div className="profile-form-grid">
+              <label>Full name<input autoComplete="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={80} required /></label>
+              <label>Mobile number (optional)<input type="tel" inputMode="tel" autoComplete="tel" value={contactPhone} onChange={(event) => setContactPhone(event.target.value)} placeholder="+91 98765 43210" maxLength={24} required /><small className="profile-field-hint">Required so the salon can contact you about your booking. No OTP verification needed.</small></label>
+              <label>Gender (optional)<select value={gender} onChange={(event) => setGender(event.target.value)}><option value="">(Select)</option><option value="Male">Male</option><option value="Female">Female</option><option value="Others">Others</option></select></label>
+              <label>Date of birth<input type="date" value={dateOfBirth} onChange={(event) => setDateOfBirth(event.target.value)} /></label>
+              <label>Location / area<input value={locationLabel} onChange={(event) => setLocationLabel(event.target.value)} maxLength={160} placeholder="Your area or address" /></label>
+              <CoordinateFields
+                latitude={latitude}
+                longitude={longitude}
+                pinCode={pinCode}
+                onChange={(field, value) => {
+                  if (field === 'lat') setLatitude(value);
+                  else if (field === 'lng') setLongitude(value);
+                  else setPinCode(value);
+                }}
+                onError={setProfileError}
+                required={false}
+              />
+            </div>
+            <div className="profile-contact-details">
+              <div><span>Email</span><strong>{user.email || 'Not added'}</strong></div>
+              <div><span>Verified sign-in phone</span><strong>{user.phone || 'Not added'}</strong></div>
+              <div><span>UID</span><strong>{user.uid || 'Not assigned'}</strong></div>
+              <p>The mobile number above is saved as a contact number for salons and is not OTP-verified. Your sign-in email and phone cannot be changed here.</p>
+            </div>
+            {profileError && <p className="form-error" role="alert">{profileError}</p>}
+            <div className="profile-edit-actions">
+              <button className="button button-primary profile-save" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save changes'}</button>
+              <button className="button button-soft profile-save" type="button" onClick={cancelProfileEdit} disabled={saving}>Cancel</button>
+            </div>
+          </form>
+        ) : (
+          <>
+            <div className="profile-readonly-grid">
+              <div><span>Full name</span><strong>{name || 'Not added'}</strong></div>
+              <div><span>Contact mobile</span><strong>{contactPhone || 'Not added'}</strong></div>
+              <div><span>Gender</span><strong>{gender || 'Not added'}</strong></div>
+              <div><span>Date of birth</span><strong>{dateOfBirth || 'Not added'}</strong></div>
+              <div><span>Location / area</span><strong>{locationLabel || 'Not added'}</strong></div>
+              <div><span>Latitude</span><strong>{latitude || 'Not added'}</strong></div>
+              <div><span>Longitude</span><strong>{longitude || 'Not added'}</strong></div>
+              <div><span>Area PIN code</span><strong>{pinCode || 'Not added'}</strong></div>
+              <div><span>UID</span><strong>{user.uid || 'Not assigned'}</strong></div>
+            </div>
+            <div className="profile-contact-details">
+              <div><span>Email</span><strong>{user.email || 'Not added'}</strong></div>
+              <div><span>Verified sign-in phone</span><strong>{user.phone || 'Not added'}</strong></div>
+              <p>Your sign-in email and verified phone cannot be changed here.</p>
+            </div>
+            {profileError && <p className="form-error" role="alert">{profileError}</p>}
+            {profileMessage && <p className="profile-success" role="status">{profileMessage}</p>}
+          </>
+        )}
       </section>
     </section>
   );
@@ -1385,7 +1384,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
 
       {error && <div className="alert" role="alert">{error}</div>}
       {cancelActionError && <div className="alert" role="alert">{cancelActionError}</div>}
-      {loading && <p className="muted orders-history-message inline-loading-status" role="status"><span className="inline-loading-spinner" aria-hidden="true" />Loading booking history…</p>}
+      {loading && <LoadingState className="orders-history-loading">Loading booking history…</LoadingState>}
       {!loading && !error && !bookings.length && <div className="panel-box profile-empty"><h3>No matching orders</h3><p className="muted">Try changing or clearing the filters.</p></div>}
       <div className="orders-history-list">
         {bookings.map((booking) => {
@@ -1436,7 +1435,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
       </div>
 
       <div className="orders-history-pagination">
-        {page < pages && <button className="button button-soft button-small" disabled={loading} onClick={() => setPage((current) => current + 1)}>{loading ? 'Loading…' : 'Load 10 more'}</button>}
+        {page < pages && <button className="button button-soft button-small" disabled={loading} onClick={() => setPage((current) => current + 1)}>{loading ? <><span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />Loading…</> : 'Load 10 more'}</button>}
       </div>
     </section>
   );
@@ -1474,9 +1473,10 @@ const salonToDraft = (salon) => ({
   })),
 });
 
-function SalonProfilePage({ salons, loaded, onRefresh, onSalonChanged, onBack, onSignOut }) {
+function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onBack, onSignOut }) {
   const [selectedId, setSelectedId] = useState(salons[0]?.id || '');
   const [creating, setCreating] = useState(false);
+  const [editingSalon, setEditingSalon] = useState(false);
   const [draft, setDraft] = useState(emptySalonDraft);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -1498,6 +1498,10 @@ function SalonProfilePage({ salons, loaded, onRefresh, onSalonChanged, onBack, o
     setError('');
     setMessage('');
   }, [creating, selectedId, selectedSalon]);
+
+  useEffect(() => {
+    setEditingSalon(false);
+  }, [creating, selectedId]);
 
   const updateField = (field, value) => setDraft((current) => ({ ...current, [field]: value }));
   const uploadSalonLogo = async (event) => {
@@ -1569,6 +1573,7 @@ function SalonProfilePage({ salons, loaded, onRefresh, onSalonChanged, onBack, o
       await onRefresh();
       await onSalonChanged();
       setCreating(false);
+      setEditingSalon(false);
       if (result.salon?.id) setSelectedId(result.salon.id);
       setMessage(result.message);
     } catch (requestError) {
@@ -1605,6 +1610,13 @@ function SalonProfilePage({ salons, loaded, onRefresh, onSalonChanged, onBack, o
     setError('');
   };
 
+  const cancelSalonEdit = () => {
+    if (selectedSalon) setDraft(salonToDraft(selectedSalon));
+    setError('');
+    setMessage('');
+    setEditingSalon(false);
+  };
+
   return (
     <section className="profile-page salon-profile-page">
       <div className="salon-profile-header">
@@ -1615,7 +1627,12 @@ function SalonProfilePage({ salons, loaded, onRefresh, onSalonChanged, onBack, o
         <button className="button button-soft profile-signout" onClick={onSignOut}>Sign out</button>
       </div>
 
-      {!loaded ? <div className="panel-box profile-empty"><p className="muted">Loading your salons…</p></div> : (
+      <div className="salon-profile-account-uid panel-box">
+        <span>Your account UID</span>
+        <strong>{user.uid || 'Not assigned'}</strong>
+      </div>
+
+      {!loaded ? <LoadingState className="salon-profile-loading">Loading your salons…</LoadingState> : (
         <>
           <div className="salon-profile-toolbar">
             {salons.length > 0 && !creating && <label>Salon<select value={selectedId} onChange={(event) => { setSelectedId(event.target.value); setMessage(''); setError(''); }}>{salons.map((salon) => <option key={salon.id} value={salon.id}>{salon.name}</option>)}</select></label>}
@@ -1636,9 +1653,60 @@ function SalonProfilePage({ salons, loaded, onRefresh, onSalonChanged, onBack, o
           {creating && <div className="salon-profile-toolbar"><button type="button" className="text-button back-navigation" onClick={() => setCreating(false)} aria-label="Cancel adding salon" title="Cancel adding salon"><svg className="back-navigation-icon" viewBox="0 0 32 24" aria-hidden="true"><path d="M13 3 3 12l10 9M4 12h25" /></svg></button></div>}
           {loaded && !salons.length && !creating && <div className="panel-box profile-empty"><h3>Your salon profile starts here</h3><p className="muted">Add salon details and services to submit your salon for approval.</p><button className="button button-primary" onClick={startCreating}>Create salon profile</button></div>}
 
-          {(creating || selectedSalon) && (
+          {!creating && selectedSalon && !editingSalon && (
+            <section className="salon-profile-details panel-box">
+              <div className="profile-details-heading">
+                <h2>Details</h2>
+                <button
+                  className="profile-edit-button"
+                  type="button"
+                  aria-label={`Edit ${selectedSalon.name} details`}
+                  title="Edit salon details"
+                  onClick={() => {
+                    setError('');
+                    setMessage('');
+                    setEditingSalon(true);
+                  }}
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" /></svg>
+                </button>
+              </div>
+              <div className="salon-profile-readonly-grid">
+                <div><span>Salon name</span><strong>{selectedSalon.name || 'Not added'}</strong></div>
+                <div><span>City</span><strong>{selectedSalon.city || 'Not added'}</strong></div>
+                <div><span>Address</span><strong>{selectedSalon.address || 'Not added'}</strong></div>
+                <div><span>Salon phone</span><strong>{selectedSalon.phone || 'Not added'}</strong></div>
+                <div><span>Latitude</span><strong>{selectedSalon.lat ?? 'Not added'}</strong></div>
+                <div><span>Longitude</span><strong>{selectedSalon.lng ?? 'Not added'}</strong></div>
+                <div><span>Area PIN code</span><strong>{selectedSalon.pinCode || 'Not added'}</strong></div>
+              </div>
+              <div className="salon-profile-readonly-media">
+                <div className="salon-logo-preview">
+                  {selectedSalon.image ? <img src={selectedSalon.image} alt={`${selectedSalon.name} logo`} /> : <span>{getInitials(selectedSalon.name || 'Salon')}</span>}
+                </div>
+                <div><span>Salon profile logo</span><strong>{selectedSalon.image ? 'Uploaded' : 'Not added'}</strong></div>
+              </div>
+              {!!selectedSalon.images?.length && <div className="salon-gallery-previews">
+                {selectedSalon.images.map((image, index) => <div className="salon-gallery-item" key={`${index}-${image.slice(0, 32)}`}><img src={image} alt={`${selectedSalon.name} photo ${index + 1}`} /></div>)}
+              </div>}
+              <div className="salon-profile-readonly-services">
+                <h3>Services and prices</h3>
+                {selectedSalon.services?.length
+                  ? selectedSalon.services.map((service, index) => <div className="salon-profile-readonly-service" key={service._id || `${service.name}-${index}`}>
+                    <strong>{service.name}</strong>
+                    <span>{service.category || 'Service'}</span>
+                    <span>{money(Number(service.price) || 0)} · {service.durationMinutes || 30} min</span>
+                  </div>)
+                  : <p className="muted">No services added.</p>}
+              </div>
+              {error && <p className="form-error" role="alert">{error}</p>}
+              {message && <p className="profile-success" role="status">{message}</p>}
+            </section>
+          )}
+
+          {(creating || (selectedSalon && editingSalon)) && (
             <form className="salon-profile-form panel-box" onSubmit={submit}>
-              <h2>{creating ? 'Salon details' : 'Edit salon details'}</h2>
+              <h2>{creating ? 'Salon details' : 'Edit details'}</h2>
               <div className="salon-profile-fields">
                 <label>Salon name<input value={draft.name} onChange={(event) => updateField('name', event.target.value)} maxLength={100} required /></label>
                 <label>City<input value={draft.city} onChange={(event) => updateField('city', event.target.value)} maxLength={80} required /></label>
@@ -1690,7 +1758,10 @@ function SalonProfilePage({ salons, loaded, onRefresh, onSalonChanged, onBack, o
               </div>
               {error && <p className="form-error" role="alert">{error}</p>}
               {message && <p className="profile-success" role="status">{message}</p>}
-              <button className="button button-primary profile-save" type="submit" disabled={saving}>{saving ? 'Saving…' : creating ? 'Submit salon for approval' : 'Save salon profile'}</button>
+              <div className="profile-edit-actions">
+                <button className="button button-primary profile-save" type="submit" disabled={saving}>{saving ? 'Saving…' : creating ? 'Submit salon for approval' : 'Save salon profile'}</button>
+                {!creating && <button className="button button-soft profile-save" type="button" onClick={cancelSalonEdit} disabled={saving}>Cancel</button>}
+              </div>
             </form>
           )}
         </>
@@ -2229,7 +2300,7 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
         </form>
       )}
 
-      {loading && <p className="muted admin-loading">Loading records…</p>}
+      {loading && <LoadingState className="admin-records-loading">Loading records…</LoadingState>}
       {!loading && !records.length && <div className="panel-box profile-empty"><p className="muted">No matching records.</p></div>}
       <div className="admin-record-list">
         {records.map((record) => {
@@ -2316,7 +2387,7 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
         })}
       </div>
       <div className="admin-pagination">
-        {page < pages && <button className="button button-soft button-small" disabled={loading} onClick={() => setPage((current) => current + 1)}>{loading ? 'Loading…' : 'Load 10 more'}</button>}
+        {page < pages && <button className="button button-soft button-small" disabled={loading} onClick={() => setPage((current) => current + 1)}>{loading ? <><span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />Loading…</> : 'Load 10 more'}</button>}
       </div>
       <p className="fine-print admin-safety-note">Passwords and payment data are never editable. Permanent deletion asks for confirmation and is blocked when historical bookings or ownership links must be retained. Blocked accounts and salons are excluded from normal access and discovery.</p>
     </section>
@@ -2959,7 +3030,7 @@ function MessagesPage({
                 setSelectedRecipient(null);
               }}>×</button>}
             </div>
-            {recipientLoading && <small className="muted">Searching…</small>}
+            {recipientLoading && <small className="muted"><span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />Searching…</small>}
             {!!recipients.length && <div className="messages-recipient-results">{recipients.map((recipient) => {
               const details = user.role === 'admin'
                 ? [recipient.uid, recipient.email, recipient.contactPhone || recipient.phone].filter(Boolean).join(' · ')
@@ -2978,7 +3049,7 @@ function MessagesPage({
             {search.trim().length >= 2 && !recipientLoading && !recipients.length && !selectedRecipient && <small className="muted">No matching active accounts.</small>}
             {selectedRecipient && <p className="messages-selected-recipient">New chat with <strong>{selectedRecipient.name}</strong><button className="text-button" type="button" onClick={() => setSelectedRecipient(null)}>Change</button></p>}
           </div>}
-          {inboxLoading && <p className="muted messages-inbox-loading inline-loading-status" role="status"><span className="inline-loading-spinner" aria-hidden="true" />Loading conversations…</p>}
+          {inboxLoading && <LoadingState className="messages-page-loading-overlay">Loading conversations…</LoadingState>}
           {!inboxLoading && !conversations.length && <p className="muted messages-empty-inbox">Your private conversations will appear here.</p>}
           <div className="messages-conversation-list">
             {conversations.map((conversation) =>             <button type="button" className={`messages-conversation-item ${conversation.id === conversationId ? 'active' : ''}`} key={conversation.id} onClick={() => {
@@ -2994,7 +3065,7 @@ function MessagesPage({
             </button>)}
           </div>
           {hasMoreConversations && <button type="button" className="messages-load-more" onClick={loadMoreConversations} disabled={loadingMoreChats}>
-            {loadingMoreChats ? 'Loading chats…' : 'Load 10 more chats'}
+            {loadingMoreChats ? <><span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />Loading chats…</> : 'Load 10 more chats'}
           </button>}
           {!hasMoreConversations && conversations.length > 0 && <small className="messages-end-of-inbox">You’re all caught up.</small>}
         </aside>
@@ -3166,7 +3237,7 @@ function NotificationsPage({ onUnreadChange }) {
     <section className="notifications-page">
       <div className="messages-page-heading"><div><span className="eyebrow">Account updates</span><h1>Notifications</h1></div>{notifications.some((item) => !item.readAt) && <button className="button button-soft button-small" type="button" onClick={markAllRead}>Mark all read</button>}</div>
       {error && <div className="alert" role="alert">{error}</div>}
-      {loading && <p className="muted">Loading notifications…</p>}
+      {loading && <LoadingState className="notifications-loading">Loading notifications…</LoadingState>}
       {!loading && !notifications.length && <div className="panel-box profile-empty"><h3>You’re all caught up</h3><p className="muted">Important booking updates will appear here.</p></div>}
       <div className="notifications-list">{notifications.map((notification) => {
         const details = notification.details || {};
@@ -3262,7 +3333,7 @@ export function RejectionFeedbackPage() {
         <section className="panel-box rejection-feedback-card">
           <span className="eyebrow">Customer feedback</span>
           <h1>Tell us what happened</h1>
-          {loading && <p className="muted">Checking your secure feedback link…</p>}
+          {loading && <LoadingState className="feedback-loading">Checking your secure feedback link…</LoadingState>}
           {details && !submitted && <form className="stack-form" onSubmit={submitFeedback}>
             <p>Your booking at <strong>{details.salonName}</strong> was rejected.</p>
             <p className="feedback-rejection-reason"><strong>Salon’s reason:</strong> {details.rejectionReason}</p>
@@ -4419,6 +4490,7 @@ function App() {
           user.role === 'owner' ? (
             <SalonProfilePage
               key={user.id}
+              user={user}
               salons={ownerSalons}
               loaded={ownerSalonsLoaded}
               onRefresh={loadOwnerSalons}
@@ -4430,14 +4502,9 @@ function App() {
             <ProfilePage
               key={user.id}
               user={user}
-              bookings={bookings}
-              serverClockOffsetMs={serverClockOffsetMs}
-              onClockSync={setServerClockOffsetMs}
               onUserUpdated={setUser}
               onBack={openHome}
               onSignOut={signOut}
-              onCancelBooking={cancelBooking}
-              onOpenUpiPayment={openUpiPayment}
               onAnnouncementChanged={refreshAnnouncement}
             />
           )
