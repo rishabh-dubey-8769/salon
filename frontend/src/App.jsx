@@ -1143,7 +1143,7 @@ function ProfilePage({ user, bookings, serverClockOffsetMs, onClockSync, onUserU
               <div className="history-meta"><strong>{booking.status === 'cancelled' ? `${money(booking.paymentAmount)} advance payment cancelled` : booking.paymentStatus === 'paid' ? `${money(booking.paymentAmount)} advance payment paid` : `${money(booking.paymentAmount)} advance payment pending`}</strong>{booking.paymentMethod === 'upi_manual' && <small>Service charge to pay at salon: {money(booking.total)}</small>}{booking.paymentMethod === 'upi_manual' && booking.upiReference && booking.paymentStatus === 'pending' && <small>UPI reference submitted: {booking.upiReference} · Awaiting verification</small>}{booking.paymentMethod !== 'upi_manual' && booking.paymentMode === 'token' && <small>{money(Math.max(0, booking.total - booking.paymentAmount))} balance at salon</small>}{booking.appointmentDate && <small>Appointment: {formatAppointmentDate(booking.appointmentDate)}</small>}<small>Booked: {new Date(booking.createdAt).toLocaleString()}</small>{booking.status === 'pending_payment' && booking.paymentMethod === 'upi_manual' && !booking.upiReference && booking.upiPayment && <button className="button button-soft button-small" onClick={() => onOpenUpiPayment(booking, booking.upiPayment)}>Pay ₹{booking.paymentAmount} advance</button>}{['user', 'customer'].includes(user.role) && canCustomerCancelBooking(booking) && <button className="text-button danger-text" onClick={() => onCancelBooking(booking.id)}>Cancel booking</button>}</div>
             </article>
           ))}
-          {historyLoading && <p className="muted">Loading booking history…</p>}
+          {historyLoading && <p className="muted inline-loading-status" role="status"><span className="inline-loading-spinner" aria-hidden="true" />Loading booking history…</p>}
           {historyPage < historyPages && <div className="load-more-row"><button className="button button-soft button-small" type="button" onClick={loadMoreHistory} disabled={historyLoadingMore}>{historyLoadingMore ? 'Loading…' : 'Load 10 more'}</button></div>}
         </div>
       </section>
@@ -1385,7 +1385,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
 
       {error && <div className="alert" role="alert">{error}</div>}
       {cancelActionError && <div className="alert" role="alert">{cancelActionError}</div>}
-      {loading && <p className="muted orders-history-message">Loading booking history…</p>}
+      {loading && <p className="muted orders-history-message inline-loading-status" role="status"><span className="inline-loading-spinner" aria-hidden="true" />Loading booking history…</p>}
       {!loading && !error && !bookings.length && <div className="panel-box profile-empty"><h3>No matching orders</h3><p className="muted">Try changing or clearing the filters.</p></div>}
       <div className="orders-history-list">
         {bookings.map((booking) => {
@@ -2978,7 +2978,7 @@ function MessagesPage({
             {search.trim().length >= 2 && !recipientLoading && !recipients.length && !selectedRecipient && <small className="muted">No matching active accounts.</small>}
             {selectedRecipient && <p className="messages-selected-recipient">New chat with <strong>{selectedRecipient.name}</strong><button className="text-button" type="button" onClick={() => setSelectedRecipient(null)}>Change</button></p>}
           </div>}
-          {inboxLoading && <p className="muted">Loading conversations…</p>}
+          {inboxLoading && <p className="muted messages-inbox-loading inline-loading-status" role="status"><span className="inline-loading-spinner" aria-hidden="true" />Loading conversations…</p>}
           {!inboxLoading && !conversations.length && <p className="muted messages-empty-inbox">Your private conversations will appear here.</p>}
           <div className="messages-conversation-list">
             {conversations.map((conversation) =>             <button type="button" className={`messages-conversation-item ${conversation.id === conversationId ? 'active' : ''}`} key={conversation.id} onClick={() => {

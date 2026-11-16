@@ -31,9 +31,11 @@ a { color: inherit; text-decoration: none; }
 .app-shell.is-boot-loading > :not(.global-loader) { filter: blur(2px); pointer-events: none; user-select: none; }
 .global-loader { position: fixed; z-index: 1000; inset: 0; display: grid; place-items: center; background: rgba(251, 248, 244, .42); backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px); }
 .global-loader::after { width: 48px; height: 48px; border: 4px solid rgba(232, 109, 76, .18); border-top-color: var(--primary); border-right-color: #d98b6f; border-radius: 50%; box-shadow: 0 2px 8px rgba(100, 67, 47, .08); animation: salon-loader-spin .85s linear infinite; content: ""; }
+.inline-loading-status { display: flex; align-items: center; gap: 9px; }
+.inline-loading-spinner { width: 17px; height: 17px; flex: none; border: 2px solid rgba(232, 109, 76, .2); border-top-color: var(--primary); border-radius: 50%; animation: salon-loader-spin .85s linear infinite; }
 @keyframes salon-loader-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
-  .global-loader::after { animation-duration: 2.5s; }
+  .global-loader::after, .inline-loading-spinner { animation-duration: 2.5s; }
 }
 .topbar { position: sticky; z-index: 20; top: 8px; min-height: 104px; display: grid; grid-template-columns: auto minmax(280px, 580px) auto; align-items: center; justify-content: space-between; gap: 25px; border-bottom: 1px solid rgba(51, 35, 26, .07); background: var(--paper); }
 .topbar-no-search { grid-template-columns: auto minmax(0, 1fr); }
@@ -706,6 +708,7 @@ a { color: inherit; text-decoration: none; }
 .orders-history-reference-form p { grid-column: 1 / -1; margin: 0; }
 .orders-history-reference-form .form-error { color: #a53d58; }
 .orders-history-message { margin: 18px 0; }
+.messages-inbox-loading { margin: 14px 0; }
 .orders-history-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 15px; color: #867d75; font-size: .73rem; }
 .orders-history-pagination > div { display: flex; align-items: center; gap: 10px; }
 .load-more-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px 14px; padding: 14px 0 4px; }
