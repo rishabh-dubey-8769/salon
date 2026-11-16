@@ -4,6 +4,10 @@ import { formatSalonDistance, readStoredLocationFix, shouldAcceptLocationFix, st
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? 'https://salon-g34s.onrender.com' : '');
 const money = (value) => `₹${Number(value || 0).toLocaleString('en-IN')}`;
+const getTelHref = (value) => {
+  const phone = typeof value === 'string' ? value.trim().replace(/[\s().-]/g, '') : '';
+  return /^\+?[1-9]\d{9,14}$/.test(phone) ? `tel:${phone}` : '';
+};
 const bookingStatusLabel = (status) => {
   const labels = {
     pending_payment: 'Booking: pending',
@@ -69,7 +73,9 @@ const formatAppointmentDate = (value) => {
 const LIST_PAGE_SIZE = 10;
 const PAGE_HASHES = {
   home: '#home',
+  messages: '#messages',
   orders: '#orders',
+  notifications: '#notifications',
   admin: '#dashboard',
   salon: '#owner',
   profile: '#profile',
@@ -186,6 +192,19 @@ function BackArrowButton({ onClick, label = 'Back to home', className = '' }) {
   );
 }
 
+function PhoneIcon({ className = '' }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M7.18 3.45h1.96c.58 0 1.09.39 1.24.95l.72 2.7c.13.49-.01 1.01-.37 1.37L9.16 10.04a13.67 13.67 0 0 0 4.8 4.8l1.57-1.57c.36-.36.88-.5 1.37-.37l2.7.72c.56.15.95.66.95 1.24v1.96c0 .68-.55 1.23-1.23 1.23C11.01 18.05 5.95 12.99 5.95 6.68c0-.68.55-1.23 1.23-1.23Z" />
+    </svg>
+  );
+}
+
+function MessagesNavIcon({ className = '', active = false }) {
+  const src = active ? '/messages-icon.png?v=3' : '/messages-icon-inactive.png?v=1';
+  return <img className={className} src={src} alt="" aria-hidden="true" />;
+}
+
 function ConfirmationDialog({ confirmation, onResolve }) {
   useEffect(() => {
     if (!confirmation) return undefined;
@@ -249,7 +268,12 @@ async function api(path, options = {}) {
   });
   const contentType = response.headers.get('content-type') || '';
   const payload = contentType.includes('application/json') ? await response.json() : null;
-  if (!response.ok) throw new Error(payload?.message || `Request failed (${response.status}).`);
+  if (!response.ok) {
+    if (payload?.code === 'ACCOUNT_RESTRICTED') {
+      window.dispatchEvent(new Event('salonflow:account-restricted'));
+    }
+    throw new Error(payload?.message || `Request failed (${response.status}).`);
+  }
   const responseReceivedAt = Date.now();
   const serverTime = Date.parse(payload?.serverTime);
   if (Number.isFinite(serverTime)) {
@@ -575,6 +599,66 @@ const announcementDurations = {
   '1w': 7 * 24 * 60 * 60_000,
 };
 
+function AdminNotificationBroadcast() {
+  const [formOpen, setFormOpen] = useState(false);
+  const [audience, setAudience] = useState('both');
+  const [message, setMessage] = useState('');
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const sendNotification = async (event) => {
+    event.preventDefault();
+    setError('');
+    setNotice('');
+    setSending(true);
+    try {
+      const result = await api('/api/admin/notifications/broadcast', {
+        method: 'POST',
+        body: JSON.stringify({ audience, message }),
+      });
+      setNotice(result.message || 'Notification sent.');
+      setMessage('');
+      setFormOpen(false);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="admin-notification-broadcast">
+      <div className="admin-notification-broadcast-heading">
+        <div><h3>Send a notification</h3><p className="muted">Deliver a message to selected accounts’ notification bells.</p></div>
+        {!formOpen && <button className="button button-primary admin-announcement-open-form" type="button" onClick={() => {
+          setError('');
+          setNotice('');
+          setFormOpen(true);
+        }}>＋ Create notification</button>}
+      </div>
+      {formOpen && <form className="admin-announcement-form" onSubmit={sendNotification}>
+        <label>Send to
+          <select value={audience} onChange={(event) => setAudience(event.target.value)}>
+            <option value="customers">All customers</option>
+            <option value="salon_owners">All salon owners</option>
+            <option value="both">Customers and salon owners</option>
+          </select>
+        </label>
+        <label>Message
+          <textarea value={message} onChange={(event) => setMessage(event.target.value)} maxLength={2000} rows={4} required placeholder="Write the notification message…" />
+        </label>
+        {error && <p className="form-error" role="alert">{error}</p>}
+        <div className="admin-announcement-form-actions">
+          <button className="button button-primary" type="submit" disabled={sending || !message.trim()}>{sending ? 'Sending…' : 'Send notification'}</button>
+          <button className="button button-soft" type="button" onClick={() => setFormOpen(false)} disabled={sending}>Cancel</button>
+        </div>
+      </form>}
+      {notice && <p className="profile-success" role="status">{notice}</p>}
+    </div>
+  );
+}
+
 function AnnouncementManager({ onChanged }) {
   const [announcements, setAnnouncements] = useState([]);
   const [formOpen, setFormOpen] = useState(false);
@@ -771,6 +855,7 @@ function AnnouncementManager({ onChanged }) {
           );
         })}
       </div>
+      <AdminNotificationBroadcast />
     </section>
   );
 }
@@ -2238,133 +2323,12 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
   );
 }
 
-async function prepareContactImage(file) {
-  if (!file.type.startsWith('image/')) throw new Error('Choose an image file to attach.');
-  if (file.size > 10 * 1024 * 1024) throw new Error('Choose an image smaller than 10 MB.');
-
-  const imageUrl = URL.createObjectURL(file);
-  try {
-    const image = new Image();
-    image.src = imageUrl;
-    await image.decode();
-    let scale = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight));
-
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-      canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/jpeg', Math.max(0.45, 0.82 - attempt * 0.06));
-      if (dataUrl.length <= 1_200_000) return dataUrl;
-      scale *= 0.78;
-    }
-    throw new Error('This image is too large to attach. Choose a smaller image.');
-  } finally {
-    URL.revokeObjectURL(imageUrl);
-  }
-}
-
-function ContactAdminDialog({ user, onClose, onSent }) {
-  const [message, setMessage] = useState('');
-  const [attachment, setAttachment] = useState('');
-  const [attachmentName, setAttachmentName] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const issueType = user.role === 'owner' ? 'Salon Owner Issue' : 'Customer issue';
-  const busyRef = useRef(busy);
-  const onCloseRef = useRef(onClose);
-  busyRef.current = busy;
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    const handleKeyDown = (event) => {
-      if (event.key === 'Escape' && !busyRef.current) onCloseRef.current();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.body.style.overflow = previousOverflow;
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, []);
-
-  const selectImage = async (event) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    setError('');
-    try {
-      setAttachment(await prepareContactImage(file));
-      setAttachmentName(file.name);
-    } catch (imageError) {
-      setAttachment('');
-      setAttachmentName('');
-      setError(imageError.message);
-    }
-    event.target.value = '';
-  };
-
-  const submit = async (event) => {
-    event.preventDefault();
-    setError('');
-    setBusy(true);
-    try {
-      const result = await api('/api/contact', {
-        method: 'POST',
-        body: JSON.stringify({
-          message,
-          ...(attachment ? { attachment: { dataUrl: attachment } } : {}),
-        }),
-      });
-      onSent(result.message);
-    } catch (requestError) {
-      setError(requestError.message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="dialog-backdrop auth-dialog-backdrop" role="presentation" onMouseDown={(event) => {
-      if (event.target === event.currentTarget && !busy) onClose();
-    }}>
-      <section className="auth-dialog contact-dialog" role="dialog" aria-modal="true" aria-labelledby="contact-admin-title">
-        <button className="icon-button dialog-close close-control" type="button" onClick={onClose} disabled={busy} aria-label="Close dialog">×</button>
-        <span className="eyebrow">SalonFlow support</span>
-        <h2 id="contact-admin-title">Contact admin</h2>
-        <p className="muted">Your message will be sent securely to the SalonFlow admin.</p>
-        <form className="contact-admin-form" onSubmit={submit}>
-          <label>
-            Subject
-            <input value={issueType} readOnly aria-readonly="true" />
-          </label>
-          <label>
-            Your issue or feedback
-            <textarea value={message} onChange={(event) => setMessage(event.target.value)} maxLength={5000} rows={5} required disabled={busy} placeholder="Describe the issue or feedback…" />
-          </label>
-          <div className="contact-admin-upload">
-            <label className="button button-soft button-small" htmlFor="contact-admin-image">＋ Attach screenshot or image</label>
-            <input id="contact-admin-image" type="file" accept="image/*" onChange={selectImage} disabled={busy} />
-            {attachmentName && <span className="fine-print" title={attachmentName}>{attachmentName}</span>}
-            {attachment && <button className="text-button" type="button" disabled={busy} onClick={() => { setAttachment(''); setAttachmentName(''); }}>Remove image</button>}
-          </div>
-          {attachment && <img className="contact-admin-preview" src={attachment} alt="Screenshot attachment preview" />}
-          {error && <p className="form-error" role="alert">{error}</p>}
-          <div className="contact-admin-actions">
-            <button className="button button-soft" type="button" onClick={onClose} disabled={busy}>Cancel</button>
-            <button className="button button-primary" type="submit" disabled={busy || !message.trim()}>{busy ? 'Sending…' : 'Send message'}</button>
-          </div>
-        </form>
-      </section>
-    </div>
-  );
-}
-
 function AuthDialog({ onClose, onSignedIn, notify }) {
   const [mode, setMode] = useState('login');
   const [accountType, setAccountType] = useState('user');
   const [name, setName] = useState('');
   const [contact, setContact] = useState('');
+  const [mobileNumber, setMobileNumber] = useState('');
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [otpDigits, setOtpDigits] = useState(['', '', '', '', '', '']);
@@ -2389,6 +2353,7 @@ function AuthDialog({ onClose, onSignedIn, notify }) {
     setMode(nextMode);
     setContact('');
     setName('');
+    setMobileNumber('');
     resetVerification();
   };
 
@@ -2488,7 +2453,7 @@ function AuthDialog({ onClose, onSignedIn, notify }) {
       const path = mode === 'reset' ? '/api/auth/reset-password' : '/api/auth/register';
       const body = mode === 'reset'
         ? { ...contactBody, password, verificationToken }
-        : { ...contactBody, name, password, accountType, verificationToken };
+        : { ...contactBody, contactPhone: mobileNumber, name, password, accountType, verificationToken };
       const result = await api(path, { method: 'POST', body: JSON.stringify(body) });
       onSignedIn(result.user);
       onClose();
@@ -2564,6 +2529,7 @@ function AuthDialog({ onClose, onSignedIn, notify }) {
                 <>
                   <label>Your name<input autoComplete="name" value={name} onChange={(event) => setName(event.target.value)} required maxLength={80} /></label>
                   <label>Account type<select value={accountType} onChange={(event) => setAccountType(event.target.value)}><option value="user">Customer</option><option value="owner">Salon owner</option></select></label>
+                  <label>Mobile number<input type="tel" inputMode="tel" autoComplete="tel" placeholder="+91 98765 43210" value={mobileNumber} onChange={(event) => setMobileNumber(event.target.value)} maxLength={24} required /><small className="profile-field-hint">Required for every account. This number is saved without OTP verification.</small></label>
                 </>
               )}
               <label>{mode === 'reset' ? 'New password' : 'Password'}<input type="password" autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} required /></label>
@@ -2573,7 +2539,7 @@ function AuthDialog({ onClose, onSignedIn, notify }) {
           {error && <p className="form-error" role="alert">{error}</p>}
           {(mode === 'login' || verified) && <button className="button button-primary full-width" type="submit" disabled={busy}>{busy ? 'Working…' : mode === 'login' ? 'Sign in' : mode === 'reset' ? 'Update password' : 'Create account'}</button>}
         </form>
-        <p className="fine-print">{mode === 'login' ? 'Passwords are never sent back to your browser.' : 'Passwords are never sent back to your browser. Verification codes expire after five minutes.'}</p>
+        <p className="fine-print">{mode === 'login' ? 'Passwords are never sent back to your browser.' : mode === 'register' ? 'Email verification is required. Mobile numbers are required for all accounts and are not OTP-verified.' : 'Passwords are never sent back to your browser. Verification codes expire after five minutes.'}</p>
       </section>
     </div>
   );
@@ -2607,6 +2573,645 @@ function MessageComposer({ recipient, onSend, onClose }) {
       {sent && <p className="profile-success" role="status">Message sent.</p>}
       <div className="message-composer-actions"><button className="button button-primary button-small" type="submit" disabled={sending || !message.trim()}>{sending ? 'Sending…' : 'Send message'}</button><button className="text-button" type="button" onClick={onClose}>Close</button></div>
     </form>
+  );
+}
+
+const mergeConversations = (current, incoming) => {
+  const conversationsById = new Map(current.map((conversation) => [conversation.id, conversation]));
+  for (const conversation of incoming) conversationsById.set(conversation.id, conversation);
+  return [...conversationsById.values()].sort((first, second) =>
+    new Date(second.lastMessageAt || 0).getTime() - new Date(first.lastMessageAt || 0).getTime()
+  );
+};
+
+function MessagesPage({
+  user,
+  initialConversationId,
+  onConversationChange,
+  onOpenAdminChat,
+  ownerSalons = [],
+  onOwnerBlock,
+  onAdminBlock,
+}) {
+  const [conversations, setConversations] = useState([]);
+  const [conversationId, setConversationId] = useState(initialConversationId || '');
+  const [activeConversation, setActiveConversation] = useState(null);
+  const [loadingConversation, setLoadingConversation] = useState(Boolean(initialConversationId));
+  const [draft, setDraft] = useState('');
+  const [replyingTo, setReplyingTo] = useState(null);
+  const [search, setSearch] = useState('');
+  const [recipients, setRecipients] = useState([]);
+  const [selectedRecipient, setSelectedRecipient] = useState(null);
+  const [inboxLoading, setInboxLoading] = useState(true);
+  const [recipientLoading, setRecipientLoading] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [loadingMoreChats, setLoadingMoreChats] = useState(false);
+  const [hasMoreConversations, setHasMoreConversations] = useState(false);
+  const [conversationInfoOpen, setConversationInfoOpen] = useState(false);
+  const [error, setError] = useState('');
+  const [ownerBlockSalonId, setOwnerBlockSalonId] = useState(ownerSalons[0]?.id || '');
+  const inboxRequestRef = useRef(0);
+  const conversationRequestRef = useRef(0);
+  const loadedConversationPageRef = useRef(1);
+  const loadingMoreChatsRef = useRef(false);
+  const conversationInfoTimerRef = useRef(null);
+  const chatHistoryRef = useRef(null);
+  const messageElementsRef = useRef(new Map());
+  const swipeStartRef = useRef(null);
+  const pendingJumpMessageIdRef = useRef('');
+
+  const loadInbox = useCallback(async (quiet = false) => {
+    const requestId = quiet ? inboxRequestRef.current : ++inboxRequestRef.current;
+    if (!quiet) setInboxLoading(true);
+    try {
+      const result = await api('/api/messages?page=1&limit=10');
+      if (requestId === inboxRequestRef.current) {
+        const pageConversations = result.conversations || [];
+        if (quiet) {
+          setConversations((current) => mergeConversations(current, pageConversations));
+          setHasMoreConversations((result.pages || 1) > loadedConversationPageRef.current);
+        } else {
+          loadedConversationPageRef.current = 1;
+          setConversations(pageConversations);
+          setHasMoreConversations((result.pages || 1) > 1);
+        }
+      }
+    } catch (requestError) {
+      if (requestId === inboxRequestRef.current) setError(requestError.message);
+    } finally {
+      if (requestId === inboxRequestRef.current && !quiet) setInboxLoading(false);
+    }
+  }, []);
+
+  const loadMoreConversations = async () => {
+    if (!hasMoreConversations || loadingMoreChatsRef.current) return;
+    loadingMoreChatsRef.current = true;
+    setLoadingMoreChats(true);
+    setError('');
+    const nextPage = loadedConversationPageRef.current + 1;
+    try {
+      const result = await api(`/api/messages?page=${nextPage}&limit=10`);
+      setConversations((current) => mergeConversations(current, result.conversations || []));
+      loadedConversationPageRef.current = nextPage;
+      setHasMoreConversations(nextPage < (result.pages || 1));
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      loadingMoreChatsRef.current = false;
+      setLoadingMoreChats(false);
+    }
+  };
+
+  const showConversationInfo = () => {
+    setConversationInfoOpen(true);
+    window.clearTimeout(conversationInfoTimerRef.current);
+    conversationInfoTimerRef.current = window.setTimeout(() => setConversationInfoOpen(false), 4000);
+  };
+
+  const hideConversationInfo = () => {
+    window.clearTimeout(conversationInfoTimerRef.current);
+    setConversationInfoOpen(false);
+  };
+
+  const chooseReplyTarget = (message) => {
+    setReplyingTo(message);
+    setError('');
+  };
+
+  const beginMessageSwipe = (event, message) => {
+    if (event.pointerType === 'mouse' || event.target.closest?.('button, a')) return;
+    swipeStartRef.current = { id: message.id, x: event.clientX, y: event.clientY };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+  };
+
+  const finishMessageSwipe = (event, message) => {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start || start.id !== message.id) return;
+    const deltaX = event.clientX - start.x;
+    const deltaY = event.clientY - start.y;
+    if (Math.abs(deltaX) >= 58 && Math.abs(deltaX) > Math.abs(deltaY) * 1.35) {
+      chooseReplyTarget(message);
+    }
+  };
+
+  const scrollToMessage = (messageId) => {
+    const target = messageElementsRef.current.get(messageId);
+    if (!target || !chatHistoryRef.current?.contains(target)) return;
+    target.classList.remove('is-reference-highlight');
+    window.requestAnimationFrame(() => target.classList.add('is-reference-highlight'));
+    window.setTimeout(() => target.classList.remove('is-reference-highlight'), 1800);
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const jumpToMessage = (replyTo, referencingMessageId) => {
+    if (!replyTo?.messageId) return;
+    if (messageElementsRef.current.has(replyTo.messageId)) {
+      scrollToMessage(replyTo.messageId);
+      return;
+    }
+    pendingJumpMessageIdRef.current = replyTo.messageId;
+    setActiveConversation((current) => {
+      if (!current || current.messages.some((message) => message.id === replyTo.messageId)) return current;
+      const referencingIndex = current.messages.findIndex((message) => message.id === referencingMessageId);
+      const referencedMessage = {
+        id: replyTo.messageId,
+        senderId: replyTo.senderId,
+        recipientId: replyTo.senderId === user.id
+          ? String(selectedChatParticipant?._id || selectedChatParticipant?.id || '')
+          : user.id,
+        text: replyTo.text,
+        createdAt: replyTo.createdAt,
+        readAt: null,
+      };
+      const messages = [...current.messages];
+      messages.splice(referencingIndex < 0 ? 0 : referencingIndex, 0, referencedMessage);
+      return { ...current, messages };
+    });
+  };
+
+  useEffect(() => {
+    const pendingMessageId = pendingJumpMessageIdRef.current;
+    if (!pendingMessageId || !messageElementsRef.current.has(pendingMessageId)) return;
+    pendingJumpMessageIdRef.current = '';
+    scrollToMessage(pendingMessageId);
+  }, [activeConversation?.messages]);
+
+  useEffect(() => () => window.clearTimeout(conversationInfoTimerRef.current), []);
+
+  const loadConversation = useCallback(async (id, quiet = false) => {
+    const requestId = ++conversationRequestRef.current;
+    if (!id) {
+      setActiveConversation(null);
+      setLoadingConversation(false);
+      return;
+    }
+    if (!quiet) setLoadingConversation(true);
+    try {
+      const result = await api(`/api/messages/${id}`);
+      if (requestId !== conversationRequestRef.current) return;
+      setActiveConversation(result.conversation);
+      setError('');
+      await loadInbox(true);
+    } catch (requestError) {
+      if (requestId === conversationRequestRef.current) {
+        if (requestError.message === 'Conversation not found.') {
+          setConversationId('');
+          onConversationChange('');
+          setActiveConversation(null);
+          setError('');
+          await loadInbox(true);
+          return;
+        }
+        setError(requestError.message);
+        if (!quiet) setActiveConversation(null);
+      }
+    } finally {
+      if (requestId === conversationRequestRef.current) {
+        setLoadingConversation(false);
+      }
+    }
+  }, [loadInbox, onConversationChange]);
+
+  useEffect(() => {
+    loadInbox();
+    const timer = window.setInterval(() => loadInbox(true), 15_000);
+    return () => {
+      window.clearInterval(timer);
+      inboxRequestRef.current += 1;
+    };
+  }, [loadInbox, user.id]);
+
+  useEffect(() => {
+    setConversationId(initialConversationId || '');
+  }, [initialConversationId]);
+
+  useEffect(() => {
+    pendingJumpMessageIdRef.current = '';
+    setReplyingTo(null);
+  }, [conversationId, selectedRecipient]);
+
+  useEffect(() => {
+    if (user.isActive !== false) return;
+    setConversations([]);
+    loadedConversationPageRef.current = 1;
+    setHasMoreConversations(false);
+    setConversationId('');
+    setSelectedRecipient(null);
+    setActiveConversation(null);
+    setLoadingConversation(false);
+    onConversationChange('');
+  }, [user.isActive, onConversationChange]);
+
+  useEffect(() => {
+    onConversationChange(conversationId);
+    if (conversationId) setSelectedRecipient(null);
+    loadConversation(conversationId);
+    if (!conversationId) return undefined;
+    const timer = window.setInterval(() => loadConversation(conversationId, true), 7_000);
+    return () => {
+      window.clearInterval(timer);
+      conversationRequestRef.current += 1;
+    };
+  }, [conversationId, loadConversation, onConversationChange]);
+
+  useEffect(() => {
+    if (!ownerBlockSalonId && ownerSalons[0]?.id) setOwnerBlockSalonId(ownerSalons[0].id);
+  }, [ownerBlockSalonId, ownerSalons]);
+
+  useEffect(() => {
+    const trimmedSearch = search.trim();
+    if (trimmedSearch.length < 2) {
+      setRecipients([]);
+      setRecipientLoading(false);
+      return undefined;
+    }
+    let active = true;
+    setRecipientLoading(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await api(`/api/messages/recipients?search=${encodeURIComponent(trimmedSearch)}`);
+        if (active) setRecipients(result.recipients || []);
+      } catch (requestError) {
+        if (active) setError(requestError.message);
+      } finally {
+        if (active) setRecipientLoading(false);
+      }
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [search, user.role]);
+
+  const send = async (event) => {
+    event.preventDefault();
+    if (!draft.trim() || sending) return;
+    setSending(true);
+    setError('');
+    try {
+      const result = selectedRecipient
+        ? await api('/api/messages/start', {
+          method: 'POST',
+          body: JSON.stringify({ recipientId: selectedRecipient._id || selectedRecipient.id, message: draft }),
+        })
+        : await api(`/api/messages/${conversationId}`, {
+          method: 'POST',
+          body: JSON.stringify({ message: draft, replyToMessageId: replyingTo?.id }),
+        });
+      setDraft('');
+      setReplyingTo(null);
+      if (result.conversationId && result.conversationId !== conversationId) {
+        setConversationId(result.conversationId);
+      } else if (result.sentMessage) {
+        setActiveConversation((current) => current && ({
+          ...current,
+          messages: [...current.messages, result.sentMessage].slice(-10),
+          lastMessage: result.sentMessage.text,
+          lastMessageAt: result.sentMessage.createdAt,
+          lastMessageSenderId: user.id,
+        }));
+      }
+      setSelectedRecipient(null);
+      setSearch('');
+      await loadInbox(true);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const beginAdminConversation = async () => {
+    setError('');
+    try {
+      const result = await onOpenAdminChat();
+      if (result?.conversationId) setConversationId(result.conversationId);
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  };
+
+  const selectedChatParticipant = activeConversation?.participant || selectedRecipient;
+  const mobileNumber = selectedChatParticipant?.contactPhone || selectedChatParticipant?.phone || '';
+  const phoneHref = getTelHref(mobileNumber);
+  const ownerBlockedSalonIds = selectedChatParticipant?.ownerBlockedSalonIds || [];
+  const canShowParticipantPhone = user.role === 'admin' ||
+    (user.role === 'user' && selectedChatParticipant?.role === 'owner');
+  const canOfferCall = (
+    user.role === 'admin' ||
+    (user.role === 'user' && selectedChatParticipant?.role === 'owner')
+  );
+  const isBlockedInSelectedSalon = ownerBlockedSalonIds.includes(ownerBlockSalonId);
+  const isOwnerCustomerConversation = user.role === 'owner' && selectedChatParticipant?.role === 'user';
+
+  const changeAdminBlock = async () => {
+    if (!selectedChatParticipant || !onAdminBlock) return;
+    try {
+      const isActive = await onAdminBlock(selectedChatParticipant, selectedChatParticipant.isActive !== false);
+      if (isActive === null) return;
+      setActiveConversation((current) => current && ({
+        ...current,
+        participant: { ...current.participant, isActive },
+      }));
+      setSelectedRecipient((current) => current && ({ ...current, isActive }));
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  };
+
+  const changeOwnerBlock = async () => {
+    if (!selectedChatParticipant || !ownerBlockSalonId || !onOwnerBlock) return;
+    try {
+      const blocked = await onOwnerBlock(ownerBlockSalonId, selectedChatParticipant._id, !isBlockedInSelectedSalon);
+      if (blocked === null) return;
+      const updateBlockedSalons = (participant) => ({
+        ...participant,
+        ownerBlockedSalonIds: blocked
+          ? [...new Set([...(participant.ownerBlockedSalonIds || []), ownerBlockSalonId])]
+          : (participant.ownerBlockedSalonIds || []).filter((id) => id !== ownerBlockSalonId),
+      });
+      setActiveConversation((current) => current && ({
+        ...current,
+        participant: updateBlockedSalons(current.participant),
+      }));
+      setSelectedRecipient((current) => current && updateBlockedSalons(current));
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  };
+
+  return (
+    <section className="messages-page">
+      <div className="messages-page-heading">
+        <div><span className="eyebrow">Private one-to-one chats</span><h1>Messages</h1></div>
+        {user.role !== 'admin' && <button className="button button-soft button-small" type="button" onClick={beginAdminConversation}>Chat with admin</button>}
+      </div>
+      <div className="messages-layout">
+        <aside className={`messages-inbox panel-box ${conversationId || selectedRecipient ? 'has-open-chat' : ''}`} aria-label="Your conversations">
+          {user.isActive !== false && <div className="messages-recipient-search">
+            <label htmlFor="message-recipient">Start a conversation</label>
+            <div className="messages-recipient-search-control">
+              <input id="message-recipient" value={search} onChange={(event) => { setSearch(event.target.value); setSelectedRecipient(null); }} placeholder={user.role === 'admin' ? 'Search name, UID, email, or mobile' : 'Find a person to message'} />
+              {search && <button type="button" className="messages-search-clear" aria-label="Clear search" title="Clear search" onClick={() => {
+                setSearch('');
+                setRecipients([]);
+                setSelectedRecipient(null);
+              }}>×</button>}
+            </div>
+            {recipientLoading && <small className="muted">Searching…</small>}
+            {!!recipients.length && <div className="messages-recipient-results">{recipients.map((recipient) => {
+              const details = user.role === 'admin'
+                ? [recipient.uid, recipient.email, recipient.contactPhone || recipient.phone].filter(Boolean).join(' · ')
+                : '';
+              return <button type="button" key={recipient._id || recipient.id} onClick={() => {
+                setConversationId('');
+                setActiveConversation(null);
+                setLoadingConversation(false);
+                setSelectedRecipient(recipient);
+                setRecipients([]);
+              }}>
+                <strong>{recipient.name}</strong>
+                <small>{recipient.role === 'owner' ? 'Salon owner' : 'Customer'}{details ? ` · ${details}` : ''}</small>
+              </button>;
+            })}</div>}
+            {search.trim().length >= 2 && !recipientLoading && !recipients.length && !selectedRecipient && <small className="muted">No matching active accounts.</small>}
+            {selectedRecipient && <p className="messages-selected-recipient">New chat with <strong>{selectedRecipient.name}</strong><button className="text-button" type="button" onClick={() => setSelectedRecipient(null)}>Change</button></p>}
+          </div>}
+          {inboxLoading && <p className="muted">Loading conversations…</p>}
+          {!inboxLoading && !conversations.length && <p className="muted messages-empty-inbox">Your private conversations will appear here.</p>}
+          <div className="messages-conversation-list">
+            {conversations.map((conversation) =>             <button type="button" className={`messages-conversation-item ${conversation.id === conversationId ? 'active' : ''}`} key={conversation.id} onClick={() => {
+              if (conversation.id === conversationId) return;
+              setActiveConversation(null);
+              setLoadingConversation(true);
+              setSelectedRecipient(null);
+              setConversationId(conversation.id);
+            }}>
+              <span className={`messages-avatar ${conversation.participant?.profileImage ? 'has-image' : ''}`}>{conversation.participant?.profileImage ? <img src={conversation.participant.profileImage} alt="" /> : getInitials(conversation.participant?.name || 'User')}</span>
+              <span className="messages-conversation-copy"><strong>{conversation.participant?.name || 'SalonFlow user'}</strong><small>{conversation.lastMessage || 'Open conversation'}</small></span>
+              <span className="messages-conversation-meta"><time>{conversation.lastMessageAt ? new Date(conversation.lastMessageAt).toLocaleDateString() : ''}</time>{conversation.unreadCount > 0 && <b className="messages-unread-count">{conversation.unreadCount}</b>}</span>
+            </button>)}
+          </div>
+          {hasMoreConversations && <button type="button" className="messages-load-more" onClick={loadMoreConversations} disabled={loadingMoreChats}>
+            {loadingMoreChats ? 'Loading chats…' : 'Load 10 more chats'}
+          </button>}
+          {!hasMoreConversations && conversations.length > 0 && <small className="messages-end-of-inbox">You’re all caught up.</small>}
+        </aside>
+        <section className="messages-chat panel-box" aria-label="Conversation">
+          {!activeConversation && !selectedRecipient && (loadingConversation
+            ? <div className="messages-chat-placeholder messages-conversation-loading" role="status" aria-live="polite">
+              <span className="messages-loading-art" aria-hidden="true">
+                <span className="messages-loading-ring" />
+                <span className="messages-loading-bubble"><svg viewBox="0 0 24 24"><path d="M5 6.5h14v10H11l-4.5 3v-3H5z" /><path d="M8.5 10h7M8.5 13h4.5" /></svg></span>
+              </span>
+              <h2>Opening your conversation</h2>
+              <p>Please wait while we load the latest messages.</p>
+              <span className="messages-loading-dots" aria-hidden="true"><i /><i /><i /></span>
+            </div>
+            : <div className="messages-chat-placeholder"><span aria-hidden="true">✉</span><h2>Select a conversation</h2><p className="muted">Only you and the other participant can view these messages. Chats keep the latest 10 messages.</p></div>)}
+          {(activeConversation || selectedRecipient) && <div className="messages-chat-content">
+            <header className="messages-chat-heading">
+              <button type="button" className="text-button messages-back-to-inbox" aria-label="Back to conversations" onClick={() => { setConversationId(''); setSelectedRecipient(null); }}>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
+              </button>
+              <span className={`messages-avatar ${selectedChatParticipant?.profileImage ? 'has-image' : ''}`}>
+                {selectedChatParticipant?.profileImage
+                  ? <img src={selectedChatParticipant.profileImage} alt="" />
+                  : getInitials(selectedChatParticipant?.name || 'User')}
+              </span>
+              <div className="messages-chat-person">
+                <strong>{selectedChatParticipant?.name || 'SalonFlow user'}</strong>
+                <div className="messages-chat-details">
+                  <small>Email: {selectedChatParticipant?.email || 'Not available'}</small>
+                  {user.role === 'admin' && <small>UID: {selectedChatParticipant?.uid || 'Not available'}</small>}
+                  {canShowParticipantPhone && <small>Mobile: {mobileNumber || 'Not available'}</small>}
+                </div>
+              </div>
+              <div className="messages-chat-actions">
+                {canOfferCall && (phoneHref
+                  ? <a className="messages-action-icon messages-call-icon" href={phoneHref} aria-label={`Call ${selectedChatParticipant.name}`} title={`Call ${selectedChatParticipant.name}`}>
+                    <PhoneIcon />
+                  </a>
+                  : <button className="messages-action-icon messages-call-icon" type="button" aria-label="Phone number unavailable" title="No phone number is saved for this account" disabled>
+                    <PhoneIcon />
+                  </button>)}
+                {user.role === 'admin' && selectedChatParticipant && <button className="messages-action-button" type="button" onClick={changeAdminBlock}>
+                  {selectedChatParticipant.isActive === false ? 'Unblock account' : 'Block account'}
+                </button>}
+                {isOwnerCustomerConversation && ownerSalons.length > 0 && <div className="messages-owner-block">
+                  <select aria-label="Select salon for customer block" value={ownerBlockSalonId} onChange={(event) => setOwnerBlockSalonId(event.target.value)}>
+                    {ownerSalons.map((salon) => <option value={salon.id} key={salon.id}>{salon.name}</option>)}
+                  </select>
+                  <button className="messages-action-button" type="button" onClick={changeOwnerBlock}>
+                    {isBlockedInSelectedSalon ? 'Unblock at salon' : 'Block at salon'}
+                  </button>
+                </div>}
+              </div>
+              <div className="messages-info-wrap" onMouseEnter={showConversationInfo} onMouseLeave={hideConversationInfo}>
+                <button type="button" className="messages-retention-info" aria-label="Chat privacy information" aria-expanded={conversationInfoOpen} onClick={showConversationInfo} onFocus={showConversationInfo} onBlur={hideConversationInfo}>ⓘ</button>
+                {conversationInfoOpen && <div className="messages-info-popover" role="tooltip">
+                  This is a private one-to-one conversation. Messages are stored on SalonFlow’s server. Only the latest 10 messages are kept in the active chat; reply quotes retain a snapshot of the referenced text.
+                </div>}
+              </div>
+            </header>
+            <div className="messages-chat-history" ref={chatHistoryRef} aria-live="polite">
+              <p className="messages-privacy-notice">Private one-to-one chat · Latest 10 messages are retained; reply quotes keep the referenced text.</p>
+              {activeConversation?.messages.map((message) => {
+                const referencedMessage = message.replyTo
+                  ? activeConversation.messages.find((item) => item.id === message.replyTo.messageId)
+                  : null;
+                const replyAuthor = message.replyTo?.senderId === user.id
+                  ? 'You'
+                  : selectedChatParticipant?.name || 'Message';
+                return <div
+                  key={message.id}
+                  id={`chat-message-${message.id}`}
+                  ref={(element) => {
+                    if (element) messageElementsRef.current.set(message.id, element);
+                    else messageElementsRef.current.delete(message.id);
+                  }}
+                  className={`chat-message ${message.senderId === user.id ? 'sent' : 'received'}`}
+                  onPointerDown={(event) => beginMessageSwipe(event, message)}
+                  onPointerUp={(event) => finishMessageSwipe(event, message)}
+                  onPointerCancel={() => { swipeStartRef.current = null; }}
+                >
+                  {message.replyTo && <button
+                    className="chat-message-quote"
+                    type="button"
+                    onClick={() => jumpToMessage(message.replyTo, message.id)}
+                    aria-label={`Jump to message from ${replyAuthor}`}
+                    title="Jump to referenced message"
+                  >
+                    <strong>{replyAuthor}</strong><span>{message.replyTo.text}</span>
+                  </button>}
+                  <p>{message.text}</p>
+                  <div className="chat-message-footer">
+                    <time>{new Date(message.createdAt).toLocaleString()}</time>
+                    <button className="chat-message-reply-button" type="button" onClick={() => chooseReplyTarget(message)} aria-label="Reply to this message" title="Reply to this message">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 6 6v1" /></svg>
+                    </button>
+                  </div>
+                </div>;
+              })}
+              {!activeConversation?.messages.length && <p className="muted messages-first-note">Start the conversation with a message.</p>}
+            </div>
+            <form className="messages-chat-compose" onSubmit={send}>
+              {replyingTo && <div className="messages-reply-preview">
+                <span><strong>Replying to {replyingTo.senderId === user.id ? 'your message' : selectedChatParticipant?.name || 'message'}</strong><small>{replyingTo.text}</small></span>
+                <button type="button" onClick={() => setReplyingTo(null)} aria-label="Cancel reply" title="Cancel reply">×</button>
+              </div>}
+              {error && <p className="form-error" role="alert">{error}</p>}
+              <textarea value={draft} onChange={(event) => setDraft(event.target.value)} maxLength={2000} rows={2} placeholder="Write a message…" aria-label="Message" required />
+              <button className="messages-send-button" type="submit" aria-label="Send message" title="Send message" disabled={sending || !draft.trim()}>
+                {sending ? <span className="messages-send-loading" aria-hidden="true">…</span> : <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12 20 4.5l-4.3 15-3.1-6.1L4.5 12Z" /><path d="m12.6 13.4 4.1-4.1" /></svg>}
+              </button>
+            </form>
+          </div>}
+          {error && !activeConversation && !selectedRecipient && <p className="form-error messages-page-error" role="alert">{error}</p>}
+        </section>
+      </div>
+    </section>
+  );
+}
+
+function NotificationsPage({ onUnreadChange }) {
+  const [notifications, setNotifications] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [now, setNow] = useState(Date.now());
+
+  const loadNotifications = useCallback(async () => {
+    try {
+      const result = await api('/api/notifications');
+      setNotifications(result.notifications || []);
+      onUnreadChange(result.unreadCount || 0);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [onUnreadChange]);
+
+  useEffect(() => {
+    loadNotifications();
+    const timer = window.setInterval(loadNotifications, 20_000);
+    return () => window.clearInterval(timer);
+  }, [loadNotifications]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const markRead = async (notificationId) => {
+    try {
+      await api(`/api/notifications/${notificationId}/read`, { method: 'PATCH' });
+      await loadNotifications();
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  };
+
+  const markAllRead = async () => {
+    try {
+      await api('/api/notifications/read-all', { method: 'PATCH' });
+      await loadNotifications();
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  };
+
+  return (
+    <section className="notifications-page">
+      <div className="messages-page-heading"><div><span className="eyebrow">Account updates</span><h1>Notifications</h1></div>{notifications.some((item) => !item.readAt) && <button className="button button-soft button-small" type="button" onClick={markAllRead}>Mark all read</button>}</div>
+      {error && <div className="alert" role="alert">{error}</div>}
+      {loading && <p className="muted">Loading notifications…</p>}
+      {!loading && !notifications.length && <div className="panel-box profile-empty"><h3>You’re all caught up</h3><p className="muted">Important booking updates will appear here.</p></div>}
+      <div className="notifications-list">{notifications.map((notification) => {
+        const details = notification.details || {};
+        const createdAt = new Date(notification.createdAt).getTime();
+        const elapsedSeconds = Number.isFinite(createdAt) ? Math.max(0, Math.floor((now - createdAt) / 1000)) : 0;
+        const remainingSeconds = Number.isFinite(details.estimatedWaitMinutes)
+          ? Math.max(0, Math.ceil(details.estimatedWaitMinutes * 60 - elapsedSeconds))
+          : null;
+        return <article className={`notification-card panel-box ${notification.readAt ? '' : 'unread'}`} key={notification.id}>
+          <span className="notification-icon" aria-hidden="true">◷</span>
+          <div className="notification-card-content">
+            <h2>{notification.title}</h2>
+            <p>{notification.message}</p>
+            {(details.salonName || details.services?.length || Number.isFinite(details.total) || remainingSeconds !== null) && <div className="notification-details">
+              {details.salonName && <span><strong>Salon</strong>{details.salonName}{[details.salonAddress, details.salonCity].filter(Boolean).join(', ') && <small>{[details.salonAddress, details.salonCity].filter(Boolean).join(', ')}</small>}</span>}
+              {!!details.services?.length && <span><strong>Selected services</strong>{details.services.map((service) => `${service.name}${Number.isFinite(service.price) ? ` · ${money(service.price)}` : ''}${Number.isFinite(service.durationMinutes) ? ` · ${service.durationMinutes} min` : ''}`).join(' · ')}</span>}
+              {Number.isFinite(details.total) && <span><strong>Service total</strong>{money(details.total)}</span>}
+              {Number.isFinite(details.queuePosition) && <span><strong>Queue</strong>Position {details.queuePosition} · {details.peopleAhead || 0} {details.peopleAhead === 1 ? 'person' : 'people'} ahead</span>}
+              {remainingSeconds !== null && <span className="notification-countdown"><strong>Estimated time until your turn</strong><b>{formatClockDuration(remainingSeconds)}</b></span>}
+              {(details.salonEmail || details.salonPhone) && <span><strong>Salon owner contact</strong><span className="notification-contact">{details.salonEmail && <a href={`mailto:${details.salonEmail}`}>{details.salonEmail}</a>}{details.salonPhone && <a href={`tel:${details.salonPhone}`}>{details.salonPhone}</a>}</span></span>}
+            </div>}
+            <div className="notification-card-footer">
+              <time>{new Date(notification.createdAt).toLocaleString()}</time>
+              {details.mapUrl && <a className="button button-soft button-small" href={details.mapUrl} target="_blank" rel="noopener noreferrer">Locate on map</a>}
+            </div>
+          </div>
+          {!notification.readAt && <button className="text-button" type="button" onClick={() => markRead(notification.id)}>Mark read</button>}
+        </article>;
+      })}</div>
+    </section>
+  );
+}
+
+function RestrictedAccountPage({ onOpenAdminChat, onOpenNotifications, onSignOut }) {
+  return (
+    <section className="restricted-account-page panel-box">
+      <span className="eyebrow">Account access</span>
+      <h1>Your account is restricted</h1>
+      <p className="muted">You can view notifications, contact the administrator, or sign out. Contact the administrator to clarify the restriction.</p>
+      <div className="restricted-account-actions">
+        <button className="button button-soft" type="button" onClick={onOpenNotifications}>View notifications</button>
+        <button className="button button-primary" type="button" onClick={onOpenAdminChat}>Message admin</button>
+        <button className="button button-soft" type="button" onClick={onSignOut}>Sign out</button>
+      </div>
+    </section>
   );
 }
 
@@ -2756,6 +3361,11 @@ function App() {
   const [bookingPanelOpen, setBookingPanelOpen] = useState(false);
   const [user, setUser] = useState(null);
   const [page, setPage] = useState(getPageFromLocation);
+  const [salonSearchOpen, setSalonSearchOpen] = useState(false);
+  const [activeConversationId, setActiveConversationId] = useState('');
+  const [unreadMessages, setUnreadMessages] = useState(0);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const searchInputRef = useRef(null);
   const [search, setSearch] = useState('');
   const [openOnly, setOpenOnly] = useState(false);
   const [maxWait, setMaxWait] = useState('');
@@ -2777,8 +3387,6 @@ function App() {
   const [confirmation, setConfirmation] = useState(null);
   const confirmationResolverRef = useRef(null);
   const [authOpen, setAuthOpen] = useState(false);
-  const [authReturnPage, setAuthReturnPage] = useState('profile');
-  const [contactAdminOpen, setContactAdminOpen] = useState(false);
   const [announcementInfo, setAnnouncementInfo] = useState({ hasActiveAnnouncement: false, announcement: null });
   const [announcementLoadError, setAnnouncementLoadError] = useState('');
   const [toast, setToast] = useState('');
@@ -2820,7 +3428,7 @@ function App() {
   const salonRequestIdRef = useRef(0);
   const bookingTriggerRef = useRef(null);
   const bookingCloseRef = useRef(null);
-  const contactAfterAuthRef = useRef(false);
+  const pendingAdminChatRef = useRef(false);
   const toastTimerRef = useRef(null);
   const requestedSalonIdRef = useRef(new URLSearchParams(window.location.search).get('salon') || '');
   const [salonQr, setSalonQr] = useState(null);
@@ -2883,6 +3491,7 @@ function App() {
   }, []);
 
   const refreshAnnouncement = useCallback(async () => {
+    if (user?.isActive === false) return;
     try {
       const result = await api('/api/announcements/active');
       if (typeof result?.hasActiveAnnouncement !== 'boolean') {
@@ -2894,35 +3503,90 @@ function App() {
       setAnnouncementInfo({ hasActiveAnnouncement: false, announcement: null });
       setAnnouncementLoadError(requestError.message);
     }
+  }, [user?.id, user?.isActive]);
+
+  const refreshNavigationBadges = useCallback(async () => {
+    if (!user) return;
+    try {
+      const messageResult = await api('/api/messages/unread-count');
+      setUnreadMessages(messageResult.unreadCount || 0);
+      const notificationResult = await api('/api/notifications/unread-count');
+      setUnreadNotifications(notificationResult.unreadCount || 0);
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }, [user?.id, user?.isActive]);
+
+  useEffect(() => {
+    const handleAccountRestricted = () => {
+      setUser((current) => current && ({ ...current, isActive: false }));
+      setPage((current) => ['messages', 'notifications'].includes(current) ? current : 'home');
+      setSalonSearchOpen(false);
+    };
+    window.addEventListener('salonflow:account-restricted', handleAccountRestricted);
+    return () => window.removeEventListener('salonflow:account-restricted', handleAccountRestricted);
   }, []);
+
+  useEffect(() => {
+    if (!sessionReady) return undefined;
+    if (!user) {
+      setUnreadMessages(0);
+      setUnreadNotifications(0);
+      return undefined;
+    }
+    refreshNavigationBadges();
+    const timer = window.setInterval(refreshNavigationBadges, 20_000);
+    return () => window.clearInterval(timer);
+  }, [sessionReady, user?.id, refreshNavigationBadges]);
+
+  useEffect(() => {
+    if (page !== 'home') setSalonSearchOpen(false);
+  }, [page]);
+
+  useEffect(() => {
+    if (page !== 'home' || !salonSearchOpen) return undefined;
+    const focusFrame = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    return () => window.cancelAnimationFrame(focusFrame);
+  }, [page, salonSearchOpen]);
+
+  const startAdminConversation = async () => {
+    const result = await api('/api/messages/admin', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    setActiveConversationId(result.conversationId);
+    setPage('messages');
+    return result;
+  };
 
   const openAdminContact = () => {
     if (!user) {
-      contactAfterAuthRef.current = true;
-      setAuthReturnPage(page);
+      pendingAdminChatRef.current = true;
       setAuthOpen(true);
       return;
     }
-    if (!['user', 'owner'].includes(user.role)) {
-      notify('Contact admin is available to customer and salon owner accounts.');
+    if (user.role === 'admin') {
+      setPage('messages');
       return;
     }
-    setContactAdminOpen(true);
+    startAdminConversation().catch((requestError) => setError(requestError.message));
   };
 
   const closeAuth = () => {
-    contactAfterAuthRef.current = false;
+    pendingAdminChatRef.current = false;
     setAuthOpen(false);
   };
 
   const handleSignedIn = (nextUser) => {
     setUser(nextUser);
-    setPage(authReturnPage);
+    setPage('home');
     notify(`Welcome, ${nextUser.name}.`);
-    if (contactAfterAuthRef.current) {
-      contactAfterAuthRef.current = false;
-      if (['user', 'owner'].includes(nextUser.role)) setContactAdminOpen(true);
-      else notify('Contact admin is available to customer and salon owner accounts.');
+    if (pendingAdminChatRef.current) {
+      pendingAdminChatRef.current = false;
+      startAdminConversation().catch((requestError) => setError(requestError.message));
     }
   };
 
@@ -2947,6 +3611,10 @@ function App() {
   useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
 
   const loadSalons = useCallback(async () => {
+    if (user?.isActive === false) {
+      setSalonsReady(true);
+      return;
+    }
     const requestId = ++salonRequestIdRef.current;
     const params = new URLSearchParams();
     if (search.trim()) params.set('search', search.trim());
@@ -2998,11 +3666,10 @@ function App() {
     } finally {
       if (requestId === salonRequestIdRef.current) setSalonsReady(true);
     }
-  }, [search, openOnly, maxWait, maxPrice, maxDistance, location]);
+  }, [search, openOnly, maxWait, maxPrice, maxDistance, location, user?.id, user?.isActive]);
 
   const submitSalonRating = async (salonId, rating) => {
     if (!user) {
-      setAuthReturnPage('home');
       setAuthOpen(true);
       return;
     }
@@ -3029,7 +3696,7 @@ function App() {
   };
 
   const loadBookings = useCallback(async () => {
-    if (!user) return;
+    if (!user || user.isActive === false) return;
     try {
       const result = await api('/api/bookings/my-bookings');
       if (Number.isFinite(result.serverClockOffsetMs)) setServerClockOffsetMs(result.serverClockOffsetMs);
@@ -3067,7 +3734,7 @@ function App() {
   }, [user, notify]);
 
   const loadReport = useCallback(async () => {
-    if (!user || !['admin', 'owner'].includes(user.role)) return;
+    if (!user || user.isActive === false || !['admin', 'owner'].includes(user.role)) return;
     const params = new URLSearchParams({ period });
     if (reportSalon) params.set('salonId', reportSalon);
     if (user.role === 'admin' && reportCustomer) params.set('customerId', reportCustomer);
@@ -3082,7 +3749,7 @@ function App() {
   }, [user, period, reportSalon, reportCustomer, serviceCategory]);
 
   const loadOwnerSalons = useCallback(async () => {
-    if (user?.role !== 'owner') return;
+    if (user?.role !== 'owner' || user.isActive === false) return;
     try {
       const result = await api('/api/salons/mine');
       setOwnerSalons(result.salons);
@@ -3095,7 +3762,7 @@ function App() {
   }, [user]);
 
   const loadQueue = useCallback(async () => {
-    if (!ownerSalonId) return;
+    if (!ownerSalonId || user?.isActive === false) return;
     try {
       const result = await api(`/api/bookings/owner/${ownerSalonId}/queue`);
       setQueue(result.queue);
@@ -3107,7 +3774,7 @@ function App() {
     } catch (requestError) {
       setError(requestError.message);
     }
-  }, [ownerSalonId]);
+  }, [ownerSalonId, user?.isActive]);
 
   useEffect(() => {
     api('/api/auth/me')
@@ -3118,13 +3785,15 @@ function App() {
 
   useEffect(() => {
     if (!sessionReady) return undefined;
+    if (user?.isActive === false) return undefined;
     refreshAnnouncement();
     const timer = window.setInterval(refreshAnnouncement, 15_000);
     return () => window.clearInterval(timer);
-  }, [sessionReady, user?.id, user?.role, refreshAnnouncement]);
+  }, [sessionReady, user?.id, user?.role, user?.isActive, refreshAnnouncement]);
 
   useEffect(() => {
     if (!announcementInfo.announcement) return undefined;
+    if (user?.isActive === false) return undefined;
     const expiryDelay = new Date(announcementInfo.announcement.expiresAt).getTime() - Date.now();
     if (expiryDelay <= 0) {
       refreshAnnouncement();
@@ -3132,7 +3801,7 @@ function App() {
     }
     const timer = window.setTimeout(refreshAnnouncement, expiryDelay + 25);
     return () => window.clearTimeout(timer);
-  }, [announcementInfo, refreshAnnouncement]);
+  }, [announcementInfo, refreshAnnouncement, user?.isActive]);
 
   useEffect(() => {
     const expectedHash = PAGE_HASHES[page];
@@ -3142,8 +3811,12 @@ function App() {
 
   useEffect(() => {
     if (!sessionReady) return;
+    if (user?.isActive === false && !['messages', 'notifications', 'home'].includes(page)) {
+      setPage('home');
+      return;
+    }
     const pageAllowed = page === 'home' ||
-      (Boolean(user) && (page === 'orders' || page === 'profile')) ||
+      (Boolean(user) && (page === 'orders' || page === 'profile' || page === 'messages' || page === 'notifications')) ||
       (page === 'salon' && user?.role === 'owner') ||
       (page === 'admin' && user?.role === 'admin');
     if (!pageAllowed) setPage('home');
@@ -3165,7 +3838,7 @@ function App() {
   }, [bootLoaderVisible]);
 
   useEffect(() => {
-    if (user?.role !== 'user') {
+    if (user?.role !== 'user' || user.isActive === false) {
       setMySalonRatings({});
       return undefined;
     }
@@ -3181,6 +3854,7 @@ function App() {
   }, [user?.id, user?.role]);
 
   useEffect(() => {
+    if (user?.isActive === false) return undefined;
     if (!navigator.geolocation) {
       setLocationStatus('unavailable');
       return undefined;
@@ -3193,7 +3867,7 @@ function App() {
       { enableHighAccuracy: true, maximumAge: 30_000, timeout: 30_000 }
     );
     return () => navigator.geolocation.clearWatch(watchId);
-  }, [applyLocationFix]);
+  }, [applyLocationFix, user?.isActive]);
 
   useEffect(() => {
     const timer = window.setTimeout(loadSalons, 250);
@@ -3215,14 +3889,14 @@ function App() {
   }, [loadBookings, loadReport, loadOwnerSalons]);
 
   useEffect(() => {
-    if (user?.role !== 'admin') return;
+    if (user?.role !== 'admin' || user.isActive === false) return;
     api('/api/admin/management/salon-options').then((result) => setAdminSalons(result.salons)).catch((requestError) => setError(requestError.message));
     api('/api/admin/salons/pending').then((result) => setPendingSalons(result.salons)).catch((requestError) => setError(requestError.message));
     api('/api/admin/management/customer-options').then((result) => setAdminCustomers(result.customers)).catch((requestError) => setError(requestError.message));
   }, [user]);
 
   useEffect(() => {
-    if (user?.role !== 'owner' || !ownerSalonId) return undefined;
+    if (user?.role !== 'owner' || user.isActive === false || !ownerSalonId) return undefined;
     loadQueue();
     const timer = window.setInterval(loadQueue, 20_000);
     return () => window.clearInterval(timer);
@@ -3263,7 +3937,6 @@ function App() {
 
   const bookNow = async () => {
     if (!user) {
-      setAuthReturnPage('home');
       setAuthOpen(true);
       return;
     }
@@ -3436,7 +4109,10 @@ function App() {
       method: 'POST',
       body: JSON.stringify({ message }),
     });
+    setActiveConversationId(result.conversationId || '');
     notify(result.message);
+    window.setTimeout(() => setPage('messages'), 500);
+    return result;
   };
 
   const setQueueStatus = async (bookingId, status, extra = {}) => {
@@ -3464,7 +4140,7 @@ function App() {
         : 'Allow this customer to make new bookings at this salon again?',
       confirmLabel: blocked ? 'Block customer' : 'Unblock customer',
       danger: blocked,
-    })) return;
+    })) return null;
     try {
       const result = await api(`/api/salons/mine/${salonId}/customers/${customerId}/block`, {
         method: 'PATCH',
@@ -3472,8 +4148,32 @@ function App() {
       });
       notify(result.message);
       await loadQueue();
+      return blocked;
     } catch (requestError) {
       setError(requestError.message);
+      return null;
+    }
+  };
+
+  const setAccountBlocked = async (participant, blocked) => {
+    if (!await requestConfirmation({
+      title: blocked ? 'Block this account?' : 'Unblock this account?',
+      message: blocked
+        ? `Restrict ${participant.name || 'this account'} to administrator chat and sign-out only?`
+        : `Restore normal access for ${participant.name || 'this account'}?`,
+      confirmLabel: blocked ? 'Block account' : 'Unblock account',
+      danger: blocked,
+    })) return null;
+    try {
+      const result = await api(`/api/admin/management/customers/${participant._id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !blocked }),
+      });
+      notify(result.message);
+      return result.customer.isActive;
+    } catch (requestError) {
+      setError(requestError.message);
+      return null;
     }
   };
 
@@ -3583,6 +4283,31 @@ function App() {
   };
 
   const reportPathForOwner = user?.role === 'owner' && page === 'salon';
+  const focusSalonSearch = () => {
+    setPage('home');
+    if (page === 'home' && salonSearchOpen) {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else {
+      setSalonSearchOpen(true);
+    }
+  };
+  const openHome = () => {
+    setPage('home');
+    setSalonSearchOpen(false);
+  };
+  const openProtectedPage = (destination) => {
+    if (destination === 'messages') setActiveConversationId('');
+    if (user?.isActive === false && !['messages', 'notifications'].includes(destination)) {
+      setPage('home');
+      return;
+    }
+    if (user) {
+      setPage(destination);
+      return;
+    }
+    setAuthOpen(true);
+  };
   const salonList = useLoadMore(salons, JSON.stringify([search, openOnly, maxWait, maxPrice, maxDistance]));
   const ownerSalonList = useLoadMore(ownerSalons, user?.id || '');
   const queueList = useLoadMore(queue, ownerSalonId);
@@ -3604,6 +4329,7 @@ function App() {
     ),
   ])].sort();
   const visibleWait = selectedSalon?.waitMinutes || 0;
+  const salonCallHref = getTelHref(selectedSalon?.phone);
   const selectSalon = (salon, event) => {
     bookingTriggerRef.current = event.currentTarget;
     setSelectedSalon(salon);
@@ -3614,47 +4340,52 @@ function App() {
   return (
     <div className={`app-shell ${bootLoaderVisible ? 'is-boot-loading' : ''}`} aria-busy={bootLoaderVisible}>
       <header className="topbar topbar-no-search">
-        <a className="brand" href="#home" onClick={() => setPage('home')} aria-label="SalonFlow home"><span className="brand-mark">S</span>SalonFlow</a>
+        <a className="brand" href="#home" onClick={openHome} aria-label="SalonFlow home"><span className="brand-mark">S</span>SalonFlow</a>
         <nav className="nav">
-          <a className={page === 'orders' ? 'active' : ''} aria-current={page === 'orders' ? 'page' : undefined} href="#orders" onClick={(event) => {
-            event.preventDefault();
-            if (user) setPage('orders');
-            else {
-              setAuthReturnPage('orders');
-              setAuthOpen(true);
-            }
-          }}>Orders &amp; history</a>
-          {user?.role === 'admin' && <a className={page === 'admin' ? 'active' : ''} aria-current={page === 'admin' ? 'page' : undefined} href="#dashboard" onClick={() => setPage('admin')}>Admin</a>}
-          {user?.role === 'owner' && <a className={page === 'salon' ? 'active' : ''} aria-current={page === 'salon' ? 'page' : undefined} href="#owner" onClick={() => setPage('salon')}>My salon</a>}
+          {user?.isActive === false ? <>
+            <a className={page === 'home' ? 'active' : ''} href="#home" onClick={openHome}><svg className="nav-item-icon nav-icon-home" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z" /><path d="M8 9h8M8 13h5" /></svg><span>Access</span></a>
+            <a className={page === 'messages' ? 'active' : ''} href="#messages" onClick={(event) => { event.preventDefault(); openProtectedPage('messages'); }}><MessagesNavIcon active={page === 'messages'} className="nav-item-icon nav-icon-messages" /><span>Messages</span>{unreadMessages > 0 && <span className="nav-unread-badge">{unreadMessages > 99 ? '99+' : unreadMessages}</span>}</a>
+            <button className={`nav-bell-button ${page === 'notifications' ? 'active' : ''}`} type="button" aria-label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`} title="Notifications" onClick={() => openProtectedPage('notifications')}>
+              <svg className="nav-bell-emoji" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg>
+              {unreadNotifications > 0 && <span className="nav-unread-badge">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}
+            </button>
+            <button className="nav-signout-button" type="button" onClick={signOut}><svg className="nav-item-icon nav-icon-signout" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5v16h5M14 8l4 4-4 4M8 12h10" /></svg><span>Sign out</span></button>
+          </> : <>
+          <a className={page === 'home' && !salonSearchOpen ? 'active' : ''} aria-current={page === 'home' && !salonSearchOpen ? 'page' : undefined} href="#home" onClick={openHome}><svg className="nav-item-icon nav-icon-home" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z" /></svg><span>Home</span></a>
+          <button className={`nav-search-button ${salonSearchOpen ? 'active' : ''}`} type="button" onClick={focusSalonSearch} aria-label="Search salons"><svg className="nav-item-icon nav-icon-search" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.5 4.5" /></svg><span>Search</span></button>
+          <a className={page === 'messages' ? 'active' : ''} aria-current={page === 'messages' ? 'page' : undefined} href="#messages" onClick={(event) => { event.preventDefault(); openProtectedPage('messages'); }}><MessagesNavIcon active={page === 'messages'} className="nav-item-icon nav-icon-messages" /><span>Messages</span>{unreadMessages > 0 && <span className="nav-unread-badge">{unreadMessages > 99 ? '99+' : unreadMessages}</span>}</a>
+          <a className={page === 'orders' ? 'active' : ''} aria-current={page === 'orders' ? 'page' : undefined} href="#orders" onClick={(event) => { event.preventDefault(); openProtectedPage('orders'); }}><svg className="nav-item-icon nav-icon-history" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3.5 2" /></svg><span>History</span></a>
           <button
-            className={`profile-avatar ${user?.profileImage ? 'has-photo' : ''}`}
+            className={`profile-avatar ${user?.profileImage ? 'has-photo' : ''} ${page === 'profile' ? 'is-active' : ''}`}
             onClick={() => {
               if (user) setPage('profile');
               else {
-                setAuthReturnPage('profile');
                 setAuthOpen(true);
               }
             }}
-            aria-label={user ? user.role === 'owner' ? 'Open salon management profile' : `Open ${user.name}'s profile` : 'Sign in to your profile'}
-            title={user?.role === 'owner' ? 'Manage your salon' : user ? 'Your profile' : 'Sign in'}
+            aria-label={user ? `Open ${user.name}'s account` : 'Sign in to your account'}
+            title={user ? 'Your account' : 'Sign in'}
+            data-nav-label="account"
           >
-            {user?.role === 'owner' && ownerSalons[0]?.image
-              ? <img src={ownerSalons[0].image} alt="" />
-              : user?.role === 'owner'
-                ? <span>{getInitials(ownerSalons[0]?.name || 'Salon')}</span>
-                : user?.profileImage
+            {user?.profileImage
               ? <img src={user.profileImage} alt="" />
               : <span>{getInitials(user?.name || '')}</span>}
           </button>
+          {user?.role === 'admin' && <a className={page === 'admin' ? 'active' : ''} aria-current={page === 'admin' ? 'page' : undefined} href="#dashboard" onClick={() => setPage('admin')}><svg className="nav-item-icon nav-icon-admin" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h8v8H3zM13 3h8v5h-8zM13 10h8v11h-8zM3 13h8v8H3z" /></svg><span>Admin</span></a>}
+          {user?.role === 'owner' && <a className={page === 'salon' ? 'active' : ''} aria-current={page === 'salon' ? 'page' : undefined} href="#owner" onClick={() => setPage('salon')}><svg className="nav-item-icon nav-icon-salon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10h18v10H3zM2 10l2-6h16l2 6M8 20v-6h8v6M7 8v2M12 8v2M17 8v2" /></svg><span>My salon</span></a>}
+          <button className={`nav-bell-button ${page === 'notifications' ? 'active' : ''}`} type="button" aria-label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`} title="Notifications" onClick={() => openProtectedPage('notifications')}>
+            <svg className="nav-bell-emoji" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg>
+            {unreadNotifications > 0 && <span className="nav-unread-badge">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}
+          </button>
+          </>}
         </nav>
       </header>
-      {announcementLoadError && sessionReady && <div className="announcement-load-error" role="alert">Could not load the admin announcement. {announcementLoadError}</div>}
-      {announcementInfo.announcement && sessionReady && <aside className="admin-announcement-banner" aria-live="polite">
+      {user?.isActive !== false && announcementLoadError && sessionReady && <div className="announcement-load-error" role="alert">Could not load the admin announcement. {announcementLoadError}</div>}
+      {user?.isActive !== false && announcementInfo.announcement && sessionReady && <aside className="admin-announcement-banner" aria-live="polite">
         <span className="announcement-alert-symbol" aria-hidden="true">⚠</span>
         <div><strong>Important message from admin</strong><p>{announcementInfo.announcement.message}</p></div>
       </aside>}
       {!user && announcementInfo.hasActiveAnnouncement && sessionReady && <button className="admin-announcement-teaser" type="button" onClick={() => {
-        setAuthReturnPage(page);
         setAuthOpen(true);
       }}>
         <span className="announcement-alert-symbol" aria-hidden="true">⚠</span>
@@ -3663,8 +4394,27 @@ function App() {
       </button>}
 
       <main id="home">
-        {page === 'orders' && user ? (
-          <OrdersHistoryPage key={`${user.id}-${user.role}`} user={user} serverClockOffsetMs={serverClockOffsetMs} onClockSync={setServerClockOffsetMs} onBack={() => setPage('home')} onCancelBooking={cancelBooking} />
+        {page === 'messages' && user ? (
+          <MessagesPage
+            key={user.id}
+            user={user}
+            initialConversationId={activeConversationId}
+            onConversationChange={setActiveConversationId}
+            onOpenAdminChat={startAdminConversation}
+            ownerSalons={ownerSalons}
+            onOwnerBlock={setCustomerBlocked}
+            onAdminBlock={setAccountBlocked}
+          />
+        ) : page === 'notifications' && user ? (
+          <NotificationsPage onUnreadChange={setUnreadNotifications} />
+        ) : user?.isActive === false ? (
+          <RestrictedAccountPage
+            onOpenAdminChat={() => startAdminConversation().catch((requestError) => setError(requestError.message))}
+            onOpenNotifications={() => openProtectedPage('notifications')}
+            onSignOut={signOut}
+          />
+        ) : page === 'orders' && user ? (
+          <OrdersHistoryPage key={`${user.id}-${user.role}`} user={user} serverClockOffsetMs={serverClockOffsetMs} onClockSync={setServerClockOffsetMs} onBack={openHome} onCancelBooking={cancelBooking} />
         ) : page === 'profile' && user ? (
           user.role === 'owner' ? (
             <SalonProfilePage
@@ -3673,7 +4423,7 @@ function App() {
               loaded={ownerSalonsLoaded}
               onRefresh={loadOwnerSalons}
               onSalonChanged={loadSalons}
-              onBack={() => setPage('home')}
+              onBack={openHome}
               onSignOut={signOut}
             />
           ) : (
@@ -3684,7 +4434,7 @@ function App() {
               serverClockOffsetMs={serverClockOffsetMs}
               onClockSync={setServerClockOffsetMs}
               onUserUpdated={setUser}
-              onBack={() => setPage('home')}
+              onBack={openHome}
               onSignOut={signOut}
               onCancelBooking={cancelBooking}
               onOpenUpiPayment={openUpiPayment}
@@ -3710,9 +4460,9 @@ function App() {
         </section> */}
 
         {page !== 'salon' && page !== 'admin' && <section className="filter-section" id="discover">
-          {page === 'home' && <div className="home-search">
+          {page === 'home' && salonSearchOpen && <div className="home-search" id="salon-search">
             <div className="search-box">
-              <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Salon name, street, or area" aria-label="Search salons" />
+              <input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Salon name, street, or area" aria-label="Search salons" />
               {search && <button className="search-clear-button close-control" type="button" onClick={() => setSearch('')} aria-label="Clear salon search" title="Clear search">×</button>}
               <button className="search-submit-button" type="button" onClick={loadSalons} aria-label="Search salons" title="Search salons">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.5 4.5" /></svg>
@@ -3825,8 +4575,15 @@ function App() {
                 <>
                   <div className="booking-salon-status" role="status"><span className="booking-status-label">Status</span><strong className={`booking-status-badge ${selectedSalon.isOpen ? 'is-open' : 'is-closed'}`}>{selectedSalon.isOpen ? 'OPEN' : 'CLOSED'}</strong></div>
                   <div className="salon-contact">
-                    {selectedSalon.phone && <a href={`tel:${selectedSalon.phone}`}>☎ Call salon</a>}
-                    <button type="button" onClick={() => user ? setMessageSalonId((current) => current === selectedSalon.id ? '' : selectedSalon.id) : setAuthOpen(true)}>✉ Message</button>
+                    {salonCallHref
+                      ? <a className="booking-call-action" href={salonCallHref} aria-label={`Call ${selectedSalon.name}`} title={`Call ${selectedSalon.name}`}><PhoneIcon className="booking-phone-icon" /><span>Call</span></a>
+                      : <button className="booking-call-action" type="button" aria-label="Salon phone number unavailable" title="Salon phone number unavailable" disabled><PhoneIcon className="booking-phone-icon" /><span>Call</span></button>}
+                    <button className="booking-message-action" type="button" onClick={() => {
+                      if (user) setMessageSalonId((current) => current === selectedSalon.id ? '' : selectedSalon.id);
+                      else {
+                        setAuthOpen(true);
+                      }
+                    }}><svg className="booking-message-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5h16a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5h-8l-5 3v-3H4A1.5 1.5 0 0 1 2.5 16v-9A1.5 1.5 0 0 1 4 5.5Z" /><path d="M8 10h8M8 13.5h5" /></svg><span>Message</span></button>
                     <MapsLocateLink salon={selectedSalon} location={location} className="booking-map-link" />
                   </div>
                   {messageSalonId === selectedSalon.id && <MessageComposer recipient={`the owner of ${selectedSalon.name}`} onClose={() => setMessageSalonId('')} onSend={(message) => sendMessage(`/api/salons/${selectedSalon.id}/message`, message)} />}
@@ -3859,7 +4616,7 @@ function App() {
         {user?.role === 'owner' && page === 'salon' && (
           <section className="dashboard-section" id="owner">
             <div className="owner-studio-heading">
-              <BackArrowButton onClick={() => setPage('home')} className="section-back-navigation" />
+              <BackArrowButton onClick={openHome} className="section-back-navigation" />
               <strong className="owner-studio-title">Owner studio</strong>
               <div className="owner-studio-actions">
                 <button
@@ -3920,7 +4677,7 @@ function App() {
                 </section>}
                 {queueList.visibleItems.map((booking) => <div className="queue-row" key={booking.id}>
                   <span className="queue-number">{booking.status === 'in_service' ? '✂' : `#${booking.queuePosition}`}</span>
-                  <div className="queue-customer"><strong>{booking.user?.name || 'Customer'}</strong><small>{booking.services.map((service) => service.name).join(' + ')} · {booking.priority}</small>{booking.user?.contactPhone && <a className="queue-phone" href={`tel:${booking.user.contactPhone}`}>☎ {booking.user.contactPhone}</a>}{booking.status === 'in_service' && <ServiceCountdown booking={booking} serverClockOffsetMs={serverClockOffsetMs} />}</div>
+                  <div className="queue-customer"><strong>{booking.user?.name || 'Customer'}</strong><small>{booking.services.map((service) => service.name).join(' + ')} · {booking.priority}</small>{booking.status === 'in_service' && <ServiceCountdown booking={booking} serverClockOffsetMs={serverClockOffsetMs} />}</div>
                   <button className="button button-soft button-small" onClick={() => setMessageBookingId((current) => current === booking.id ? '' : booking.id)}>Message</button>
                   {booking.status === 'waiting' && <>
                     <button className="button button-primary button-small" onClick={() => setQueueStatus(booking.id, 'in_service')}>Start</button>
@@ -3963,7 +4720,7 @@ function App() {
         {user?.role === 'admin' && page === 'admin' && (
           <section className="dashboard-section" id="dashboard">
             <div className="admin-dashboard-heading">
-              <BackArrowButton onClick={() => setPage('home')} className="section-back-navigation" />
+              <BackArrowButton onClick={openHome} className="section-back-navigation" />
               <strong className="owner-studio-title">{adminDashboardTab === 'dashboard' ? 'Admin dashboard' : 'Management dashboard'}</strong>
               <span aria-hidden="true" />
             </div>
@@ -4003,9 +4760,9 @@ function App() {
         )}
       </main>
 
-      <footer className="footer">
+      {user?.isActive !== false && <footer className="footer">
         <div className="footer-brand-group">
-          <a className="brand" href="#home" onClick={() => setPage('home')}><span className="brand-mark">S</span>SalonFlow</a>
+          <a className="brand" href="#home" onClick={openHome}><span className="brand-mark">S</span>SalonFlow</a>
           <p>A little more time for the things you love.</p>
         </div>
         <button className="footer-contact" type="button" onClick={openAdminContact}>
@@ -4013,7 +4770,37 @@ function App() {
           <span>Contact admin</span>
         </button>
         <span className="footer-copyright">© {new Date().getFullYear()} SalonFlow</span>
-      </footer>
+      </footer>}
+      <nav className={`mobile-bottom-nav ${user?.isActive === false ? 'restricted-mobile-nav' : ''}`} aria-label="Main navigation">
+        {user?.isActive === false ? <>
+          <button type="button" className={page === 'home' ? 'active' : ''} onClick={openHome}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z" /><path d="M8 9h8M8 13h5" /></svg><span>Access</span>
+          </button>
+          <button type="button" className={page === 'messages' ? 'active' : ''} onClick={() => openProtectedPage('messages')}>
+            <MessagesNavIcon active={page === 'messages'} className="mobile-messages-icon" /><span>Messages</span>{unreadMessages > 0 && <b>{unreadMessages > 99 ? '99+' : unreadMessages}</b>}
+          </button>
+          <button type="button" className={page === 'notifications' ? 'active' : ''} onClick={() => openProtectedPage('notifications')}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg><span>Alerts</span>{unreadNotifications > 0 && <b>{unreadNotifications > 99 ? '99+' : unreadNotifications}</b>}
+          </button>
+          <button type="button" onClick={signOut}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5v16h5M14 8l4 4-4 4M8 12h10" /></svg><span>Sign out</span></button>
+        </> : <>
+        <button type="button" className={page === 'home' && !salonSearchOpen ? 'active' : ''} aria-current={page === 'home' && !salonSearchOpen ? 'page' : undefined} onClick={openHome}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z" /></svg><span>Home</span>
+        </button>
+        <button type="button" className={salonSearchOpen ? 'search-active' : ''} aria-current={salonSearchOpen ? 'page' : undefined} onClick={focusSalonSearch}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.5 4.5" /></svg><span>Search</span>
+        </button>
+        <button type="button" className={page === 'messages' ? 'active' : ''} aria-current={page === 'messages' ? 'page' : undefined} onClick={() => openProtectedPage('messages')}>
+          <MessagesNavIcon active={page === 'messages'} className="mobile-messages-icon" /><span>Messages</span>{unreadMessages > 0 && <b>{unreadMessages > 99 ? '99+' : unreadMessages}</b>}
+        </button>
+        <button type="button" className={page === 'orders' ? 'active' : ''} aria-current={page === 'orders' ? 'page' : undefined} onClick={() => openProtectedPage('orders')}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3.5 2" /></svg><span>History</span>
+        </button>
+        <button type="button" className={page === 'profile' ? 'active' : ''} aria-current={page === 'profile' ? 'page' : undefined} onClick={() => openProtectedPage('profile')}>
+          <span className={`mobile-account-avatar ${user?.profileImage ? 'has-photo' : ''}`}>{user?.profileImage ? <img src={user.profileImage} alt="" /> : getInitials(user?.name || '')}</span><span>Account</span>
+        </button>
+        </>}
+      </nav>
       {toast && <div className="toast" role="status">{toast}</div>}
       {activeBookingsPromptOpen && <ActiveBookingsPrompt
         count={Math.max(activeBookingsPromptCount, bookings.filter((booking) => ['pending_payment', 'waiting', 'in_service'].includes(booking.status)).length)}
@@ -4031,10 +4818,6 @@ function App() {
       />}
       <ConfirmationDialog confirmation={confirmation} onResolve={resolveConfirmation} />
       {salonQr && <SalonQrDialog salon={salonQr} onClose={() => setSalonQr(null)} />}
-      {contactAdminOpen && user && <ContactAdminDialog user={user} onClose={() => setContactAdminOpen(false)} onSent={(message) => {
-        setContactAdminOpen(false);
-        notify(message);
-      }} />}
       {busy && !upiPayment && <div className="payment-preparing-backdrop" role="status" aria-live="polite">
         <div className="payment-preparing-card">
           <span className="payment-loader-spinner" aria-hidden="true" />
