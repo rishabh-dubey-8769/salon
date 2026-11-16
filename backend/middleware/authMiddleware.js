@@ -1,7 +1,53 @@
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const User = require('../models/user');
 
+const isAllowedBlockedRequest = (req) => {
+  if (req.method === 'POST' && ['/api/auth/login', '/api/auth/logout'].includes(req.path)) return true;
+  if (req.method === 'GET' && req.path === '/api/auth/me') return true;
+  if (req.method === 'GET' && ['/api/messages', '/api/messages/unread-count'].includes(req.path)) return true;
+  if (req.method === 'GET' && ['/api/notifications', '/api/notifications/unread-count'].includes(req.path)) return true;
+  if (req.method === 'PATCH' && (
+    req.path === '/api/notifications/read-all' ||
+    /^\/api\/notifications\/[a-f\d]{24}\/read$/i.test(req.path)
+  )) return true;
+  if (req.method === 'POST' && req.path === '/api/messages/admin') return true;
+  return /^\/api\/messages\/[a-f\d]{24}$/i.test(req.path) && ['GET', 'POST'].includes(req.method);
+};
+
+const restrictBlockedAccounts = async (req, res, next) => {
+  const authorization = req.headers.authorization;
+  const token = authorization?.startsWith('Bearer ')
+    ? authorization.slice(7)
+    : req.cookies.token;
+  if (!token) return next();
+
+  try {
+    const payload = jwt.verify(token, process.env.JWT_SECRET);
+    if (!mongoose.isValidObjectId(payload.sub)) return next();
+    const user = await User.findById(payload.sub);
+    if (!user) return next();
+    if (user.isActive) {
+      req.user = user;
+      return next();
+    }
+    if (!isAllowedBlockedRequest(req)) {
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_RESTRICTED',
+        message: 'Your account is restricted. You may only contact the administrator or sign out.',
+      });
+    }
+    req.user = user;
+    return next();
+  } catch (error) {
+    if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError') return next();
+    return next(error);
+  }
+};
+
 const protect = async (req, res, next) => {
+  if (req.user) return next();
   const authorization = req.headers.authorization;
   const token = authorization?.startsWith('Bearer ')
     ? authorization.slice(7)
@@ -26,6 +72,7 @@ const protect = async (req, res, next) => {
 };
 
 const optionalProtect = async (req, _res, next) => {
+  if (req.user) return next();
   const authorization = req.headers.authorization;
   const token = authorization?.startsWith('Bearer ')
     ? authorization.slice(7)
@@ -50,4 +97,4 @@ const requireRole = (...roles) => (req, res, next) => {
   return next();
 };
 
-module.exports = { protect, optionalProtect, requireRole };
+module.exports = { protect, optionalProtect, requireRole, restrictBlockedAccounts };
