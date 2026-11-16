@@ -9,9 +9,11 @@ const authRoutes = require('./routes/authRoutes');
 const salonRoutes = require('./routes/salonRoutes');
 const bookingRoutes = require('./routes/bookingRoutes');
 const adminRoutes = require('./routes/adminRoutes');
-const contactRoutes = require('./routes/contactRoutes');
 const announcementRoutes = require('./routes/announcementRoutes');
+const messageRoutes = require('./routes/messageRoutes');
+const notificationRoutes = require('./routes/notificationRoutes');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
+const { restrictBlockedAccounts } = require('./middleware/authMiddleware');
 const { getTrustProxySetting } = require('./utils/trustProxy');
 
 const app = express();
@@ -44,6 +46,7 @@ app.use((req, res, next) => {
   }
   return next();
 });
+app.use(restrictBlockedAccounts);
 app.use('/api/auth', rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 30,
@@ -56,10 +59,11 @@ app.get('/api/health', (req, res) => {
 });
 
 app.use('/api/auth', authRoutes);
+app.use('/api/messages', messageRoutes);
+app.use('/api/notifications', notificationRoutes);
 app.use('/api/salons', salonRoutes);
 app.use('/api/bookings', bookingRoutes);
 app.use('/api/admin', adminRoutes);
-app.use('/api/contact', contactRoutes);
 app.use('/api/announcements', announcementRoutes);
 app.use(notFound);
 app.use(errorHandler);
