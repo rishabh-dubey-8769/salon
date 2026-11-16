@@ -1,0 +1,62 @@
+const mongoose = require('mongoose');
+
+const notificationServiceSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, maxlength: 80 },
+    price: { type: Number, min: 0 },
+    durationMinutes: { type: Number, min: 0 },
+  },
+  { _id: false }
+);
+
+const notificationDetailsSchema = new mongoose.Schema(
+  {
+    salonName: { type: String, maxlength: 100 },
+    salonAddress: { type: String, maxlength: 200 },
+    salonCity: { type: String, maxlength: 80 },
+    salonEmail: { type: String, maxlength: 254 },
+    salonPhone: { type: String, maxlength: 20 },
+    mapUrl: { type: String, maxlength: 500 },
+    services: { type: [notificationServiceSchema], default: undefined },
+    total: { type: Number, min: 0 },
+    queuePosition: { type: Number, min: 1 },
+    peopleAhead: { type: Number, min: 0 },
+    estimatedWaitMinutes: { type: Number, min: 0 },
+  },
+  { _id: false }
+);
+
+const notificationSchema = new mongoose.Schema(
+  {
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    bookingId: { type: mongoose.Schema.Types.ObjectId, ref: 'Booking' },
+    type: {
+      type: String,
+      enum: ['turn_approaching', 'booking_confirmed', 'account_blocked', 'admin_broadcast'],
+      required: true,
+    },
+    title: { type: String, required: true, maxlength: 120 },
+    message: { type: String, required: true, maxlength: 2000 },
+    details: { type: notificationDetailsSchema, default: undefined },
+    readAt: { type: Date, default: null },
+    expiresAt: { type: Date, required: true },
+  },
+  { timestamps: true, versionKey: false, autoIndex: false }
+);
+
+notificationSchema.index({ userId: 1, createdAt: -1 });
+notificationSchema.index(
+  { userId: 1, bookingId: 1, type: 1 },
+  { unique: true, partialFilterExpression: { bookingId: { $exists: true } } }
+);
+notificationSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+notificationSchema.set('toJSON', {
+  transform(_doc, value) {
+    value.id = value._id.toString();
+    delete value._id;
+    return value;
+  },
+});
+
+module.exports = mongoose.models.Notification || mongoose.model('Notification', notificationSchema);
