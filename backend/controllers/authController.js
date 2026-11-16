@@ -81,9 +81,13 @@ const verifyOTP = async (req, res, next) => {
 const registerUser = async (req, res, next) => {
   try {
     const { name, password } = req.body;
-    const contact = normalizeContact(req.body);
+    const contact = normalizeContact({ email: req.body.email, phone: req.body.phone });
+    const contactPhone = normalizeContactPhone(req.body.contactPhone);
     if (!contact || !String(name || '').trim()) {
-      return res.status(400).json({ success: false, message: 'Name and a valid contact are required.' });
+      return res.status(400).json({ success: false, message: 'Name and a valid sign-in contact are required.' });
+    }
+    if (!contactPhone) {
+      return res.status(400).json({ success: false, message: 'Enter a valid mobile number. OTP verification is not required for this number.' });
     }
     if (!validPassword(password)) {
       return res.status(400).json({ success: false, message: 'Enter a password.' });
@@ -99,6 +103,7 @@ const registerUser = async (req, res, next) => {
     const user = await createAccount({
       name: String(name).trim(),
       [field]: contact,
+      contactPhone,
       passwordHash: await hashPassword(password),
       role: req.body.accountType === 'owner' ? 'owner' : 'user',
     });
@@ -122,7 +127,7 @@ const loginUser = async (req, res, next) => {
     const field = contact.includes('@') ? 'email' : 'phone';
     const user = await User.findOne({ [field]: contact }).select('+passwordHash');
     const verification = user && await verifyPassword(password, user.passwordHash);
-    if (!verification?.matches || !user.isActive) {
+    if (!verification?.matches) {
       return res.status(401).json({ success: false, message: 'Invalid contact or password.' });
     }
     if (verification.needsRehash) {
@@ -130,7 +135,11 @@ const loginUser = async (req, res, next) => {
       await user.save();
     }
     issueSession(res, user);
-    return res.json({ success: true, user });
+    return res.json({
+      success: true,
+      message: user.isActive ? 'Signed in successfully.' : 'Your account is restricted. You may only contact the administrator or sign out.',
+      user,
+    });
   } catch (error) {
     return next(error);
   }
