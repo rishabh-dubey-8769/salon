@@ -26,6 +26,7 @@ const {
   updateAnnouncement,
   deleteAnnouncement,
 } = require('../controllers/announcementController');
+const { sendAdminBroadcastNotification } = require('../controllers/notificationController');
 
 const router = express.Router();
 router.use(protect, requireRole('admin'));
@@ -52,5 +53,6 @@ router.get('/announcements', listAdminAnnouncements);
 router.post('/announcements', createAnnouncement);
 router.patch('/announcements/:id', updateAnnouncement);
 router.delete('/announcements/:id', deleteAnnouncement);
+router.post('/notifications/broadcast', sendAdminBroadcastNotification);
 
 module.exports = router;

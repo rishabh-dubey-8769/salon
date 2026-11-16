@@ -65,35 +65,6 @@ const buildOtpEmail = ({ code, purpose }) => {
 
 const cleanSubjectPart = (value) => String(value || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
 
-const buildMessageEmail = ({ sender, message, context }) => {
-  const safeContext = escapeHtml(context || 'your salon booking');
-  const safeName = escapeHtml(sender.name || 'A SalonFlow user');
-  const safeEmail = escapeHtml(sender.email || 'Email not provided');
-  const safeRole = escapeHtml(sender.role || 'user');
-  const safeMessage = escapeHtml(message);
-  const heading = sender.role === 'owner'
-    ? 'A message from your salon'
-    : sender.role === 'admin'
-      ? 'A message from SalonFlow support'
-      : 'A note for your salon';
-  return {
-    subject: `SalonFlow | New message about ${cleanSubjectPart(context || 'your salon')}`,
-    text: `A message about ${context || 'your salon booking'} from ${sender.name || 'a SalonFlow user'} (${sender.email || 'email not provided'}):\n\n${message}\n\nReply to this email to contact the sender.`,
-    html: renderEmailLayout({
-      preheader: `A new message about ${context || 'your salon booking'} from ${sender.name || 'a SalonFlow user'}.`,
-      content: `<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 15px;"><tr><td style="padding:7px 11px;border:1px solid #f5dfc2;border-radius:20px;background-color:#fff7e9;color:#9a6928;font-size:10px;font-weight:700;letter-spacing:1.1px;text-transform:uppercase;">A personal message</td></tr></table>
-        <h1 style="margin:0 0 7px;color:#302544;font-size:24px;line-height:1.3;">${heading}</h1>
-        <p style="margin:0 0 19px;color:#756b83;font-size:14px;line-height:1.6;">Regarding <strong style="color:#533875;">${safeContext}</strong></p>
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:15px;border:1px solid #eee8f3;border-radius:12px;background-color:#faf8fc;">
-          <tr><td style="padding:13px 15px;color:#71677c;font-size:13px;line-height:1.6;"><strong style="color:#302544;">${safeName}</strong> <span style="color:#a397b2;">· ${safeRole}</span><br>${safeEmail}</td></tr>
-        </table>
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border:1px solid #f2e5d4;border-radius:12px;background-color:#fffaf3;"><tr><td style="padding:17px 18px;border-left:4px solid #dc8c61;color:#51465c;font-size:14px;line-height:1.75;overflow-wrap:anywhere;">${safeMessage.replace(/\r?\n/g, '<br>')}</td></tr></table>
-        <p style="margin:18px 0 0;color:#756b83;font-size:13px;line-height:1.6;">Simply reply to this email to continue the conversation.</p>`,
-      footer: 'Sent with care through SalonFlow.',
-    }),
-  };
-};
-
 const buildRejectionEmail = ({ customerName, salonName, reason, feedbackUrl }) => {
   const safeName = escapeHtml(customerName || 'customer');
   const safeSalon = escapeHtml(salonName || 'the salon');
@@ -125,4 +96,4 @@ const buildRejectionEmail = ({ customerName, salonName, reason, feedbackUrl }) =
   };
 };
 
-module.exports = { buildOtpEmail, buildMessageEmail, buildRejectionEmail, escapeHtml, renderEmailLayout };
+module.exports = { buildOtpEmail, buildRejectionEmail, escapeHtml, renderEmailLayout };
