@@ -7,6 +7,16 @@ const { createAccount } = require('../utils/accountUid');
 const validPassword = (value) =>
   typeof value === 'string' && value.length > 0;
 
+const serializeAuthenticatedUser = (user) => {
+  const serialized = typeof user?.toJSON === 'function' ? user.toJSON() : { ...user };
+  if (user?._id) serialized.id = user._id.toString();
+  delete serialized._id;
+  delete serialized.passwordHash;
+  delete serialized.uid;
+  if (user?.uid) serialized.uid = user.uid;
+  return serialized;
+};
+
 const normalizeContact = ({ email, phone }) => {
   if (email && phone) return null;
   if (email) {
@@ -108,7 +118,7 @@ const registerUser = async (req, res, next) => {
       role: req.body.accountType === 'owner' ? 'owner' : 'user',
     });
     issueSession(res, user);
-    return res.status(201).json({ success: true, message: 'Account created.', user });
+    return res.status(201).json({ success: true, message: 'Account created.', user: serializeAuthenticatedUser(user) });
   } catch (error) {
     if (error.code === 11000) {
       return res.status(409).json({ success: false, message: 'An account already exists for this contact.' });
@@ -138,7 +148,7 @@ const loginUser = async (req, res, next) => {
     return res.json({
       success: true,
       message: user.isActive ? 'Signed in successfully.' : 'Your account is restricted. You may only contact the administrator or sign out.',
-      user,
+      user: serializeAuthenticatedUser(user),
     });
   } catch (error) {
     return next(error);
@@ -163,13 +173,13 @@ const resetPassword = async (req, res, next) => {
     );
     if (!user) return res.status(400).json({ success: false, message: 'Unable to reset password for this account.' });
     issueSession(res, user);
-    return res.json({ success: true, message: 'Password updated.', user });
+    return res.json({ success: true, message: 'Password updated.', user: serializeAuthenticatedUser(user) });
   } catch (error) {
     return next(error);
   }
 };
 
-const me = (req, res) => res.json({ success: true, user: req.user });
+const me = (req, res) => res.json({ success: true, user: serializeAuthenticatedUser(req.user) });
 
 const updateProfile = async (req, res, next) => {
   try {
@@ -271,7 +281,7 @@ const updateProfile = async (req, res, next) => {
       { new: true, runValidators: true }
     );
     if (!user) return res.status(404).json({ success: false, message: 'Account not found.' });
-    return res.json({ success: true, message: 'Profile updated.', user });
+    return res.json({ success: true, message: 'Profile updated.', user: serializeAuthenticatedUser(user) });
   } catch (error) {
     return next(error);
   }
