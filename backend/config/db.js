@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const Salon = require('../models/salon');
 const { ensureNotificationIndexes } = require('../utils/notificationIndexes');
+const { pruneAllNotificationHistories } = require('../utils/notificationRetention');
 const backfillAccountUids = require('../utils/backfillAccountUids');
 
 const sampleSalons = [
@@ -61,6 +62,7 @@ const connectDB = async () => {
   await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
   await ensureNotificationIndexes();
   await backfillAccountUids();
+  await pruneAllNotificationHistories();
 
   if (process.env.SEED_DEMO_SALONS === 'true' && (await Salon.countDocuments()) === 0) {
     await Salon.insertMany(sampleSalons);

@@ -16,6 +16,10 @@ const notificationDetailsSchema = new mongoose.Schema(
     salonCity: { type: String, maxlength: 80 },
     salonEmail: { type: String, maxlength: 254 },
     salonPhone: { type: String, maxlength: 20 },
+    customerName: { type: String, maxlength: 120 },
+    customerUid: { type: String, maxlength: 32 },
+    upiReference: { type: String, maxlength: 12 },
+    paymentAmount: { type: Number, min: 0 },
     mapUrl: { type: String, maxlength: 500 },
     services: { type: [notificationServiceSchema], default: undefined },
     total: { type: Number, min: 0 },
@@ -32,12 +36,22 @@ const notificationSchema = new mongoose.Schema(
     bookingId: { type: mongoose.Schema.Types.ObjectId, ref: 'Booking' },
     type: {
       type: String,
-      enum: ['turn_approaching', 'booking_confirmed', 'account_blocked', 'admin_broadcast'],
+      enum: [
+        'turn_approaching',
+        'booking_confirmed',
+        'booking_created',
+        'upi_reference_required',
+        'upi_reference_submitted',
+        'booking_cancelled',
+        'account_blocked',
+        'admin_broadcast',
+      ],
       required: true,
     },
     title: { type: String, required: true, maxlength: 120 },
     message: { type: String, required: true, maxlength: 2000 },
     details: { type: notificationDetailsSchema, default: undefined },
+    starredAt: { type: Date },
     readAt: { type: Date, default: null },
     expiresAt: { type: Date, required: true },
   },
@@ -45,6 +59,10 @@ const notificationSchema = new mongoose.Schema(
 );
 
 notificationSchema.index({ userId: 1, createdAt: -1 });
+notificationSchema.index(
+  { userId: 1, starredAt: -1, _id: -1 },
+  { partialFilterExpression: { starredAt: { $exists: true } } }
+);
 notificationSchema.index(
   { userId: 1, bookingId: 1, type: 1 },
   { unique: true, partialFilterExpression: { bookingId: { $exists: true } } }

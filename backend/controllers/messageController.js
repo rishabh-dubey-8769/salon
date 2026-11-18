@@ -9,6 +9,15 @@ const validMessage = (value) => typeof value === 'string' && value.trim().length
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const getParticipantKey = (firstId, secondId) => [firstId.toString(), secondId.toString()].sort().join(':');
+const getObjectIdString = (value) => {
+  let candidate = value;
+  while (candidate && typeof candidate === 'object' && typeof candidate.toHexString !== 'function') {
+    const nestedId = candidate._id || candidate.id;
+    if (!nestedId || nestedId === candidate) return null;
+    candidate = nestedId;
+  }
+  return mongoose.isObjectIdOrHexString(candidate) ? candidate.toString() : null;
+};
 const presentReplyTo = (replyTo) => replyTo?.messageId
   ? {
     messageId: replyTo.messageId.toString(),
@@ -81,6 +90,64 @@ const getUnreadCount = async (userId, adminIds) => {
   return result?.count || 0;
 };
 
+const addOwnerSalonDetails = async (items, viewerRole, getOwnerId) => {
+  if (!['admin', 'user'].includes(viewerRole)) return items;
+  const ownerIds = [...new Set(items
+    .map(getOwnerId)
+    .map(getObjectIdString)
+    .filter(Boolean))];
+  if (!ownerIds.length) return items;
+
+  const salonQuery = { ownerId: { $in: ownerIds } };
+  if (viewerRole === 'admin') salonQuery.phone = { $nin: ['', null] };
+  const salons = await Salon.find(salonQuery)
+    .select('_id ownerId name phone isApproved isActive')
+    .lean();
+  const salonsByOwner = new Map();
+  for (const salon of salons) {
+    const ownerId = getObjectIdString(salon.ownerId);
+    const salonId = getObjectIdString(salon._id);
+    if (!ownerId || !salonId) continue;
+    salonsByOwner.set(ownerId, [
+      ...(salonsByOwner.get(ownerId) || []),
+      {
+        id: salonId,
+        salonName: salon.name,
+        isApproved: salon.isApproved,
+        isActive: salon.isActive,
+        ...(salon.phone ? { phone: salon.phone } : {}),
+      },
+    ]);
+  }
+
+  return items.map((item) => {
+    const ownerId = getObjectIdString(getOwnerId(item));
+    const salonsForOwner = ownerId ? salonsByOwner.get(ownerId) : null;
+    if (!salonsForOwner?.length) return item;
+    const salonDetails = {
+      salonNames: salonsForOwner.map(({ salonName }) => salonName),
+      salonContacts: salonsForOwner
+        .filter(({ phone }) => phone)
+        .map(({ salonName, phone }) => ({ salonName, phone })),
+      salonProfiles: salonsForOwner
+        .filter(({ isApproved, isActive }) => isApproved && isActive)
+        .map(({ id, salonName }) => ({ id, name: salonName })),
+    };
+    if (item.role === 'owner') return { ...item, ...salonDetails };
+    if (Array.isArray(item.participantIds)) {
+      return {
+        ...item,
+        participantIds: item.participantIds.map((participant) =>
+          getObjectIdString(participant) === ownerId
+            ? { ...participant, ...salonDetails }
+            : participant
+        ),
+      };
+    }
+    return { ...item, ...salonDetails };
+  });
+};
+
 const presentConversation = (conversation, userId, viewerRole) => {
   const counterpart = conversation.participantIds.find((participant) => {
     const participantId = participant?._id || participant;
@@ -99,6 +166,9 @@ const presentConversation = (conversation, userId, viewerRole) => {
       phone,
       isActive,
       ownerBlockedSalonIds,
+      salonNames,
+      salonContacts,
+      salonProfiles,
     } = counterpart;
     visibleParticipant = { _id, name, role, profileImage };
     if (email) visibleParticipant.email = email;
@@ -106,8 +176,18 @@ const presentConversation = (conversation, userId, viewerRole) => {
       if (uid) visibleParticipant.uid = uid;
       if (contactPhone || phone) visibleParticipant.contactPhone = contactPhone || phone;
       visibleParticipant.isActive = isActive;
-    } else if (viewerRole === 'user' && role === 'owner' && (contactPhone || phone)) {
-      visibleParticipant.contactPhone = contactPhone || phone;
+    }
+    if (viewerRole === 'admin' || viewerRole === 'user') {
+      if (role === 'owner' && salonNames?.length) visibleParticipant.salonNames = salonNames;
+      if (role === 'owner' && salonContacts?.length) {
+        visibleParticipant.salonContacts = salonContacts;
+      }
+      if (role === 'owner' && isActive !== false && salonProfiles?.length) {
+        visibleParticipant.salonProfiles = salonProfiles;
+      }
+      if (viewerRole === 'user' && role === 'owner' && (contactPhone || phone)) {
+        visibleParticipant.contactPhone = contactPhone || phone;
+      }
     }
     if (viewerRole === 'owner' && role === 'user') {
       visibleParticipant.ownerBlockedSalonIds = ownerBlockedSalonIds || [];
@@ -295,6 +375,22 @@ const listRecipients = async (req, res, next) => {
       .sort({ name: 1, _id: 1 })
       .limit(40)
       .lean();
+    if (req.user.role === 'admin') {
+      const recipientsWithSalonContacts = await addOwnerSalonDetails(
+        recipients,
+        req.user.role,
+        (recipient) => recipient.role === 'owner' ? recipient._id : null
+      );
+      return res.json({ success: true, recipients: recipientsWithSalonContacts });
+    }
+    if (req.user.role === 'user') {
+      const recipientsWithSalonNames = await addOwnerSalonDetails(
+        recipients,
+        req.user.role,
+        (recipient) => recipient.role === 'owner' ? recipient._id : null
+      );
+      return res.json({ success: true, recipients: recipientsWithSalonNames });
+    }
     if (req.user.role === 'owner') {
       const ownerSalons = await Salon.find({ ownerId: req.user._id })
         .select('+blockedCustomerIds')
@@ -337,7 +433,7 @@ const getInbox = async (req, res, next) => {
     }
     const total = await Conversation.countDocuments(filter);
     const pages = Math.max(1, Math.ceil(total / limit));
-    const conversations = page > pages
+    let conversations = page > pages
       ? []
       : await Conversation.find(filter)
         .populate('participantIds', participantFields)
@@ -345,6 +441,16 @@ const getInbox = async (req, res, next) => {
         .skip((page - 1) * limit)
         .limit(limit)
         .lean();
+    conversations = await addOwnerSalonDetails(
+      conversations,
+      req.user.role,
+      (conversation) => conversation.participantIds.find((participant) => {
+        const participantId = participant?._id || participant;
+        return participantId?.toString() !== req.user._id.toString() && participant?.role === 'owner'
+          ? participantId
+          : null;
+      })
+    );
     return res.json({
       success: true,
       conversations: conversations.map((conversation) => presentConversation(conversation, req.user._id, req.user.role)),
@@ -391,6 +497,14 @@ const getConversation = async (req, res, next) => {
     });
     const updated = await Conversation.findOne(filter).populate('participantIds', participantFields).lean();
     if (!updated) return res.status(404).json({ success: false, message: 'Conversation not found.' });
+    if (['admin', 'user'].includes(req.user.role) && counterpart.role === 'owner') {
+      const [conversationWithSalonDetails] = await addOwnerSalonDetails(
+        [updated],
+        req.user.role,
+        () => counterpartId
+      );
+      updated.participantIds = conversationWithSalonDetails.participantIds;
+    }
     if (['owner', 'user'].includes(req.user.role) && ['owner', 'user'].includes(counterpart.role)) {
       const ownerId = req.user.role === 'owner' ? req.user._id : counterpartId;
       const customerId = req.user.role === 'user' ? req.user._id : counterpartId;

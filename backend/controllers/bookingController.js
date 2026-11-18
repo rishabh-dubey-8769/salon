@@ -12,6 +12,13 @@ const {
   localDateTimeToUtc,
 } = require('../utils/appointmentDate');
 const { getUpiConfig, createUpiPaymentDetails, getUpiAdvanceAmount } = require('../utils/upiPayment');
+const {
+  createAdminBookingNotification,
+  createCustomerUpiReferenceNotification,
+  updateCustomerUpiReferenceNotification,
+  cancelCustomerUpiReferenceNotification,
+  createAdminUpiReferenceNotification,
+} = require('../utils/bookingNotifications');
 const sendBookingRejectionEmail = require('../utils/sendBookingRejectionEmail');
 
 const rejectionReasonLabels = {
@@ -158,6 +165,17 @@ const createBooking = async (req, res, next) => {
       queueSequence: updatedSalon.queueCounter,
     });
 
+    try {
+      await createAdminBookingNotification({ booking, customer: user });
+    } catch (notificationError) {
+      console.error('Failed to create admin notification for booking', booking.id, notificationError);
+    }
+    try {
+      await createCustomerUpiReferenceNotification({ booking, customer: user });
+    } catch (notificationError) {
+      console.error('Failed to create customer UPI reference notification for booking', booking.id, notificationError);
+    }
+
     return res.status(201).json({
       success: true,
       message: 'Booking created. Pay the advance and submit the UPI reference for verification.',
@@ -181,8 +199,8 @@ const createBooking = async (req, res, next) => {
 const submitUpiReference = async (req, res, next) => {
   try {
     const upiReference = typeof req.body.upiReference === 'string' ? req.body.upiReference.trim() : '';
-    if (!/^\d{12}$/.test(upiReference)) {
-      return res.status(400).json({ success: false, message: 'Enter the 12-digit UPI reference number from your payment app.' });
+    if (!/^\d{10,12}$/.test(upiReference)) {
+      return res.status(400).json({ success: false, message: 'Enter the 10- to 12-digit UPI reference number from your payment app.' });
     }
     const booking = await Booking.findOneAndUpdate(
       {
@@ -204,6 +222,16 @@ const submitUpiReference = async (req, res, next) => {
     );
     if (!booking) {
       return res.status(409).json({ success: false, message: 'This booking is not awaiting a UPI reference, or a reference was already submitted.' });
+    }
+    try {
+      await updateCustomerUpiReferenceNotification({ booking, customer: req.user, upiReference });
+    } catch (notificationError) {
+      console.error('Failed to update customer UPI reference notification for booking', booking.id, notificationError);
+    }
+    try {
+      await createAdminUpiReferenceNotification({ booking, customer: req.user, upiReference });
+    } catch (notificationError) {
+      console.error('Failed to notify admins of UPI reference for booking', booking.id, notificationError);
     }
     return res.json({
       success: true,
@@ -343,7 +371,6 @@ const getUserBookings = async (req, res, next) => {
         : null;
       return {
         ...redactBookingContactFields(booking, req.user.role),
-        userUid: req.user.uid,
         ...(upiPayment ? { upiPayment } : {}),
         ...(current ? {
           queuePosition: current.queuePosition,
@@ -465,7 +492,7 @@ const getBookingHistory = async (req, res, next) => {
     if (!isCustomer) {
       const customerFields = req.user.role === 'admin'
         ? 'uid name email phone contactPhone'
-        : 'uid name email';
+        : 'name email';
       bookingsQuery = bookingsQuery.populate('userId', customerFields);
     }
     if (req.user.role === 'admin') {
@@ -479,8 +506,6 @@ const getBookingHistory = async (req, res, next) => {
       success: true,
       bookings: bookings.map((booking) => ({
         ...redactBookingContactFields(booking, req.user.role),
-        ...(isCustomer ? { userUid: req.user.uid } : {}),
-        ...(req.user.role === 'owner' ? { ownerUid: req.user.uid } : {}),
       })),
       serverTime: new Date().toISOString(),
       page,
@@ -502,13 +527,13 @@ const getSalonQueue = async (req, res, next) => {
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
     const queue = await refreshWaitEstimates(salon._id);
     const bookings = await Booking.find({ salonId: salon._id })
-      .populate('userId', 'name email uid')
+      .populate('userId', 'name email')
       .sort({ createdAt: -1 })
       .limit(100)
       .lean();
     const blockedCustomerIds = new Set(salon.blockedCustomerIds.map((id) => id.toString()));
     const blockedCustomers = await User.find({ _id: { $in: [...blockedCustomerIds] }, role: 'user' })
-      .select('name email uid')
+      .select('name email')
       .lean();
     return res.json({
       success: true,
@@ -526,7 +551,6 @@ const getSalonQueue = async (req, res, next) => {
         ...redactBookingContactFields(booking, req.user.role),
         customerBlocked: blockedCustomerIds.has(booking.userId?._id?.toString()),
       })),
-      accountUid: req.user.uid,
     });
   } catch (error) {
     return next(error);
@@ -739,14 +763,22 @@ const cancelMyBooking = async (req, res, next) => {
       { new: true, runValidators: true }
     );
     if (!cancelled) return res.status(409).json({ success: false, message: 'Booking status changed. Refresh and try again.' });
+    try {
+      await cancelCustomerUpiReferenceNotification({ booking, userId: req.user.id });
+    } catch (notificationError) {
+      console.error('Failed to update customer cancellation notification for booking', booking.id, notificationError);
+    }
     const creditToRestore = booking.paymentStatus === 'paid' ? 0 : cancelled.walletCreditUsed;
     await releaseBookingSlot(req.user.id, creditToRestore);
     const queue = await refreshWaitEstimates(booking.salonId);
+    const message = booking.paymentMethod === 'upi_manual' && booking.paymentStatus === 'pending'
+      ? 'Booking cancelled. If you already paid the UPI advance, it is not automatically refundable; contact the administrator with your transaction details.'
+      : booking.paymentStatus !== 'paid'
+        ? 'Pending payment cancelled and reserved credits returned.'
+        : 'Booking cancelled. The advance payment is non-refundable.';
     return res.json({
       success: true,
-      message: booking.paymentStatus !== 'paid'
-        ? 'Pending payment cancelled and reserved credits returned.'
-        : 'Booking cancelled. The advance payment is non-refundable.',
+      message,
       walletCreditAdded: 0,
       walletCreditReturned: creditToRestore,
       queue,

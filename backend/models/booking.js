@@ -32,7 +32,7 @@ const bookingSchema = new mongoose.Schema(
     paymentStatus: { type: String, enum: ['pending', 'paid', 'failed', 'refunded'], default: 'pending', index: true },
     upiPayeeId: { type: String, trim: true },
     upiPayeeName: { type: String, trim: true },
-    upiReference: { type: String, trim: true, match: /^\d{12}$/ },
+    upiReference: { type: String, trim: true, match: /^\d{10,12}$/ },
     paymentVerifiedAt: { type: Date },
     paymentVerifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     razorpayOrderId: { type: String, sparse: true, index: true },

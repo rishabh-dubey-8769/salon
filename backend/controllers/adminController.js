@@ -8,7 +8,11 @@ const { queueForSalon, refreshWaitEstimates } = require('../utils/queue');
 const { buildReport, asCsv } = require('../utils/report');
 const { normalizeSearchText, containsSearchText: textIncludesSearch } = require('../utils/searchText');
 const { createAccount } = require('../utils/accountUid');
-const { createBookingNotification } = require('../utils/bookingNotifications');
+const {
+  createBookingNotification,
+  cancelCustomerUpiReferenceNotification,
+} = require('../utils/bookingNotifications');
+const { pruneNotificationHistoryForRole } = require('../utils/notificationRetention');
 const Notification = require('../models/notification');
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -38,7 +42,7 @@ const containsSearchText = (field, search) => ({
     ],
   },
 });
-const accountUidQuery = (search) => /^[cs]\d{24}$/i.test(search)
+const accountUidQuery = (search) => /^[acs]\d{24}$/i.test(search)
   ? { uid: search.toUpperCase() }
   : { uid: { $regex: escapeRegex(search), $options: 'i' } };
 
@@ -225,9 +229,10 @@ const updateCustomer = async (req, res, next) => {
         userId: customer._id,
         type: 'account_blocked',
         title: 'Account access restricted',
-        message: 'Your account has been blocked by an administrator. You can contact the administrator from Messages for assistance.',
+        message: 'Your account was blocked by an administrator. Message them for help.',
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
       });
+      await pruneNotificationHistoryForRole(customer);
     }
     return res.json({ success: true, message: 'Customer details updated.', customer: customer.toObject() });
   } catch (error) {
@@ -494,6 +499,12 @@ const getManagedBookings = async (req, res, next) => {
     const { page, limit, skip } = pagination(req.query);
     const query = {};
     const { fromDate, toDate } = req.query;
+    if (req.query.bookingId) {
+      if (!mongoose.isValidObjectId(req.query.bookingId)) {
+        return res.status(400).json({ success: false, message: 'Invalid booking filter.' });
+      }
+      query._id = req.query.bookingId;
+    }
     if ((fromDate && !isDateOnly(fromDate)) || (toDate && !isDateOnly(toDate))) {
       return res.status(400).json({ success: false, message: 'Booking date filters must be valid calendar dates.' });
     }
@@ -629,16 +640,15 @@ const confirmManagedBookingPayment = async (req, res, next) => {
       ? `You are number ${queuedBooking.queuePosition} in the queue with ${Math.max(0, queuedBooking.queuePosition - 1)} people ahead.`
       : 'Your queue position will update when your appointment time is due.';
     const waitMinutes = queuedBooking?.estimatedWaitMinutes;
-    const waitSummary = Number.isFinite(waitMinutes)
-      ? waitMinutes > 0 ? ` Estimated wait: about ${waitMinutes} minute${waitMinutes === 1 ? '' : 's'}.` : ' Your turn is coming up now.'
-      : '';
-    const services = booking.services.map((service) => service.name).join(', ');
+    const hasQueueDetails = Number.isFinite(waitMinutes) || Number.isFinite(queuedBooking?.queuePosition);
     await createBookingNotification({
       booking,
       salon,
       type: 'booking_confirmed',
       title: 'Your booking is confirmed',
-      message: `Payment is confirmed for ${salon?.name || booking.salonSnapshot?.name || 'your salon'}${services ? ` (${services})` : ''}. ${queueSummary}${waitSummary}`,
+      message: hasQueueDetails
+        ? 'Payment confirmed; see your queue details below.'
+        : `Payment confirmed. ${queueSummary}`,
       queuePosition: queuedBooking?.queuePosition || undefined,
       peopleAhead: queuedBooking ? Math.max(0, queuedBooking.queuePosition - 1) : undefined,
       estimatedWaitMinutes: Number.isFinite(waitMinutes) ? waitMinutes : undefined,
@@ -686,6 +696,55 @@ const rejectManagedBookingPayment = async (req, res, next) => {
   }
 };
 
+const cancelManagedBookingPayment = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid booking id.' });
+    }
+    const booking = await Booking.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        paymentMethod: 'upi_manual',
+        paymentStatus: 'pending',
+        status: 'pending_payment',
+        $or: [
+          { upiReference: { $exists: false } },
+          { upiReference: null },
+          { upiReference: '' },
+        ],
+      },
+      {
+        $set: { paymentStatus: 'failed', status: 'cancelled', cancelledAt: new Date() },
+        $unset: { paymentExpiresAt: 1 },
+      },
+      { new: true, runValidators: true }
+    );
+    if (!booking) {
+      return res.status(409).json({
+        success: false,
+        message: 'This booking has a submitted UPI reference or is no longer awaiting payment.',
+      });
+    }
+
+    await User.updateOne(
+      { _id: booking.userId, activeBookingCount: { $gt: 0 } },
+      { $inc: { activeBookingCount: -1 } }
+    );
+    try {
+      await cancelCustomerUpiReferenceNotification({ booking, userId: booking.userId });
+    } catch (notificationError) {
+      console.error('Failed to update customer cancellation notification for booking', booking.id, notificationError);
+    }
+    return res.json({
+      success: true,
+      message: 'Unpaid booking cancelled. Any UPI advance already paid is not automatically refundable.',
+      booking,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 module.exports = {
   getReport,
   downloadReport,
@@ -705,4 +764,5 @@ module.exports = {
   updateManagedBookingStatus,
   confirmManagedBookingPayment,
   rejectManagedBookingPayment,
+  cancelManagedBookingPayment,
 };
