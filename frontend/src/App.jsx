@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { formatSalonDistance, readStoredLocationFix, shouldAcceptLocationFix, storeLocationFix } from './location.js';
 
@@ -40,6 +40,45 @@ const formatClockDuration = (seconds) => {
   const remainingSeconds = totalSeconds % 60;
   return `${String(minutes).padStart(2, '0')}:${String(remainingSeconds).padStart(2, '0')}`;
 };
+const getNotificationPanelMessage = (notification, isAdmin) => {
+  const details = notification.details || {};
+  if (
+    notification.type === 'booking_created' &&
+    details.customerName &&
+    details.salonName &&
+    details.services?.length
+  ) return 'New booking received; review the details below.';
+  if (
+    notification.type === 'upi_reference_required' &&
+    details.salonName &&
+    Number.isFinite(details.paymentAmount)
+  ) return 'Pay the advance, then submit your UPI reference below.';
+  if (notification.type === 'upi_reference_submitted' && details.upiReference) {
+    return isAdmin
+      ? 'Verify the payment credit before confirming this booking.'
+      : 'Reference submitted; awaiting administrator verification.';
+  }
+  if (
+    notification.type === 'booking_confirmed' &&
+    details.salonName &&
+    (Number.isFinite(details.queuePosition) || Number.isFinite(details.estimatedWaitMinutes))
+  ) return 'Payment confirmed; see your queue details below.';
+  if (
+    notification.type === 'turn_approaching' &&
+    details.salonName &&
+    details.services?.length &&
+    Number.isFinite(details.estimatedWaitMinutes)
+  ) {
+    const minutes = details.estimatedWaitMinutes;
+    return minutes > 0
+      ? `Your turn is coming up in about ${minutes} minute${minutes === 1 ? '' : 's'}.`
+      : 'Your turn is coming up now.';
+  }
+  if (notification.type === 'account_blocked' && /blocked by an administrator/i.test(notification.message)) {
+    return 'Blocked by an administrator. Message them for help.';
+  }
+  return notification.message;
+};
 const formatServiceTimestamp = (value) => {
   if (!value) return '';
   const date = new Date(value);
@@ -79,9 +118,46 @@ const PAGE_HASHES = {
   admin: '#dashboard',
   salon: '#owner',
   profile: '#profile',
+  settings: '#settings',
 };
 const HASH_PAGES = Object.fromEntries(Object.entries(PAGE_HASHES).map(([page, hash]) => [hash, page]));
 const getPageFromLocation = () => HASH_PAGES[window.location.hash] || 'home';
+const APP_SETTINGS_KEY = 'salonflow.preferences.v1';
+const DEFAULT_APP_SETTINGS = {
+  theme: 'day',
+  accent: 'rose',
+  textSize: 'standard',
+  reduceMotion: false,
+  compactCards: false,
+  highContrast: false,
+};
+const APP_ACCENTS = ['rose', 'violet', 'ocean'];
+const loadAppSettings = () => {
+  try {
+    const stored = window.localStorage.getItem(APP_SETTINGS_KEY);
+    if (!stored) return { settings: { ...DEFAULT_APP_SETTINGS }, error: '' };
+    const value = JSON.parse(stored);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { settings: { ...DEFAULT_APP_SETTINGS }, error: 'Saved preferences were invalid, so defaults are being used.' };
+    }
+    return {
+      settings: {
+        theme: value.theme === 'night' || value.theme === 'system' ? value.theme : 'day',
+        accent: APP_ACCENTS.includes(value.accent) ? value.accent : 'rose',
+        textSize: value.textSize === 'large' ? 'large' : 'standard',
+        reduceMotion: value.reduceMotion === true,
+        compactCards: value.compactCards === true,
+        highContrast: value.highContrast === true,
+      },
+      error: '',
+    };
+  } catch {
+    return {
+      settings: { ...DEFAULT_APP_SETTINGS },
+      error: 'Could not load saved preferences. You can still change them for this visit.',
+    };
+  }
+};
 const SALON_SERVICES = [
   { name: 'Haircut', category: 'Haircut' },
   { name: 'Beard trim', category: 'Beard & Shave' },
@@ -628,14 +704,14 @@ function AdminNotificationBroadcast() {
   };
 
   return (
-    <div className="admin-notification-broadcast">
+    <div className={`admin-notification-broadcast ${formOpen ? 'is-form-open' : ''}`}>
+      {!formOpen && <button className="button button-primary button-small admin-announcement-open-form" type="button" onClick={() => {
+        setError('');
+        setNotice('');
+        setFormOpen(true);
+      }}>＋ Create notification</button>}
       <div className="admin-notification-broadcast-heading">
-        <div><h3>Send a notification</h3><p className="muted">Deliver a message to selected accounts’ notification bells.</p></div>
-        {!formOpen && <button className="button button-primary admin-announcement-open-form" type="button" onClick={() => {
-          setError('');
-          setNotice('');
-          setFormOpen(true);
-        }}>＋ Create notification</button>}
+        <div><h3>Send a notification</h3><p className="muted">To selected accounts’ notification bells.</p></div>
       </div>
       {formOpen && <form className="admin-announcement-form" onSubmit={sendNotification}>
         <label>Send to
@@ -787,82 +863,84 @@ function AnnouncementManager({ onChanged }) {
 
   return (
     <section className="admin-announcement-manager panel-box">
-      {!formOpen && <button className="button button-primary admin-announcement-open-form" type="button" onClick={() => {
-        resetForm();
-        setFormOpen(true);
-      }}>＋ Publish a general message</button>}
-      {formOpen && <form className="admin-announcement-form" id="admin-announcement-form" onSubmit={saveAnnouncement}>
-        <label>Show to
-          <select value={audience} onChange={(event) => setAudience(event.target.value)}>
-            <option value="customers">Customers</option>
-            <option value="salon_owners">Salon owners</option>
-            <option value="both">Both</option>
-          </select>
-        </label>
-        <label>Message
-          <textarea value={message} onChange={(event) => setMessage(event.target.value)} maxLength={2000} rows={4} required placeholder="Write the general message…" />
-        </label>
-        <label>Show duration
-          <select value={duration} onChange={(event) => changeDuration(event.target.value)}>
-            <option value="5m">5 minutes</option>
-            <option value="10m">10 minutes</option>
-            <option value="30m">30 minutes</option>
-            <option value="1h">1 hour</option>
-            <option value="6h">6 hours</option>
-            <option value="1d">1 day</option>
-            <option value="1w">1 week</option>
-            <option value="custom">Choose start and end time</option>
-          </select>
-        </label>
-        {duration === 'custom' ? (
-          <div className="admin-announcement-datetime">
-            <label>Starts at<input type="datetime-local" value={startsAt} onChange={(event) => setStartsAt(event.target.value)} required /></label>
-            <label>Ends at<input type="datetime-local" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} required /></label>
+      <div className={`admin-announcement-publication ${formOpen ? 'is-form-open' : ''}`}>
+        {!formOpen && <button className="button button-primary button-small admin-announcement-open-form" type="button" onClick={() => {
+          resetForm();
+          setFormOpen(true);
+        }}>＋ Publish a general message</button>}
+        {formOpen && <form className="admin-announcement-form" id="admin-announcement-form" onSubmit={saveAnnouncement}>
+          <label>Show to
+            <select value={audience} onChange={(event) => setAudience(event.target.value)}>
+              <option value="customers">Customers</option>
+              <option value="salon_owners">Salon owners</option>
+              <option value="both">Both</option>
+            </select>
+          </label>
+          <label>Message
+            <textarea value={message} onChange={(event) => setMessage(event.target.value)} maxLength={2000} rows={4} required placeholder="Write the general message…" />
+          </label>
+          <label>Show duration
+            <select value={duration} onChange={(event) => changeDuration(event.target.value)}>
+              <option value="5m">5 minutes</option>
+              <option value="10m">10 minutes</option>
+              <option value="30m">30 minutes</option>
+              <option value="1h">1 hour</option>
+              <option value="6h">6 hours</option>
+              <option value="1d">1 day</option>
+              <option value="1w">1 week</option>
+              <option value="custom">Choose start and end time</option>
+            </select>
+          </label>
+          {duration === 'custom' ? (
+            <div className="admin-announcement-datetime">
+              <label>Starts at<input type="datetime-local" value={startsAt} onChange={(event) => setStartsAt(event.target.value)} required /></label>
+              <label>Ends at<input type="datetime-local" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} required /></label>
+            </div>
+          ) : (
+            <p className="fine-print admin-announcement-expiry">Starts immediately · Ends {new Date(expiresAt).toLocaleString()}</p>
+          )}
+          {error && <p className="form-error" role="alert">{error}</p>}
+          {notice && <p className="profile-success" role="status">{notice}</p>}
+          <div className="admin-announcement-form-actions">
+            <button className="button button-primary" type="submit" disabled={saving || !message.trim()}>{saving ? 'Saving…' : editingId ? 'Save changes' : 'Publish message'}</button>
+            {editingId && <button className="button button-soft" type="button" onClick={resetForm} disabled={saving}>Cancel edit</button>}
+            {!editingId && <button className="button button-soft" type="button" onClick={resetForm} disabled={saving}>Cancel</button>}
           </div>
-        ) : (
-          <p className="fine-print admin-announcement-expiry">Starts immediately · Ends {new Date(expiresAt).toLocaleString()}</p>
-        )}
-        {error && <p className="form-error" role="alert">{error}</p>}
-        {notice && <p className="profile-success" role="status">{notice}</p>}
-        <div className="admin-announcement-form-actions">
-          <button className="button button-primary" type="submit" disabled={saving || !message.trim()}>{saving ? 'Saving…' : editingId ? 'Save changes' : 'Publish message'}</button>
-          {editingId && <button className="button button-soft" type="button" onClick={resetForm} disabled={saving}>Cancel edit</button>}
-          {!editingId && <button className="button button-soft" type="button" onClick={resetForm} disabled={saving}>Cancel</button>}
-        </div>
-      </form>}
+        </form>}
 
-      <div className="admin-announcement-list">
-        <h3>Scheduled and published messages</h3>
-        {loading && <LoadingState className="page-loading-state-compact">Loading messages…</LoadingState>}
-        {!loading && !announcements.length && <p className="muted">No scheduled or active messages.</p>}
-        {announcements.map((announcement) => {
-          const isLive = new Date(announcement.startsAt) <= new Date();
-          return (
-            <article className="admin-announcement-card" key={announcement.id}>
-              <div className="admin-announcement-card-copy">
-                <div className="admin-announcement-card-meta">
-                  <span className={`status-pill ${isLive ? 'status-completed' : 'status-waiting'}`}>{isLive ? 'Published' : 'Scheduled'}</span>
-                  <span>{announcement.audience === 'both' ? 'Customers & salon owners' : announcement.audience === 'customers' ? 'Customers' : 'Salon owners'}</span>
+        <div className="admin-announcement-list">
+          <h3>Scheduled &amp; published</h3>
+          {loading && <LoadingState className="page-loading-state-compact">Loading messages…</LoadingState>}
+          {!loading && !announcements.length && <p className="muted">No scheduled or active messages.</p>}
+          {announcements.map((announcement) => {
+            const isLive = new Date(announcement.startsAt) <= new Date();
+            return (
+              <article className="admin-announcement-card" key={announcement.id}>
+                <div className="admin-announcement-card-copy">
+                  <div className="admin-announcement-card-meta">
+                    <span className={`status-pill ${isLive ? 'status-completed' : 'status-waiting'}`}>{isLive ? 'Published' : 'Scheduled'}</span>
+                    <span>{announcement.audience === 'both' ? 'Customers & salon owners' : announcement.audience === 'customers' ? 'Customers' : 'Salon owners'}</span>
+                  </div>
+                  <p>{announcement.message}</p>
+                  <small>{new Date(announcement.startsAt).toLocaleString()} – {new Date(announcement.expiresAt).toLocaleString()}</small>
                 </div>
-                <p>{announcement.message}</p>
-                <small>{new Date(announcement.startsAt).toLocaleString()} – {new Date(announcement.expiresAt).toLocaleString()}</small>
-              </div>
-              <div className="admin-announcement-card-actions">
-                {deletingId === announcement.id ? (
-                  <>
-                    <button className="button button-confirm-danger button-small" type="button" onClick={() => deleteAnnouncement(announcement.id)}>Confirm delete</button>
-                    <button className="button button-soft button-small" type="button" onClick={() => setDeletingId('')}>Cancel</button>
-                  </>
-                ) : (
-                  <>
-                    <button className="button button-soft button-small" type="button" onClick={() => editAnnouncement(announcement)}>Edit</button>
-                    <button className="text-button danger-text" type="button" onClick={() => setDeletingId(announcement.id)}>Delete</button>
-                  </>
-                )}
-              </div>
-            </article>
-          );
-        })}
+                <div className="admin-announcement-card-actions">
+                  {deletingId === announcement.id ? (
+                    <>
+                      <button className="button button-confirm-danger button-small" type="button" onClick={() => deleteAnnouncement(announcement.id)}>Confirm delete</button>
+                      <button className="button button-soft button-small" type="button" onClick={() => setDeletingId('')}>Cancel</button>
+                    </>
+                  ) : (
+                    <>
+                      <button className="button button-soft button-small" type="button" onClick={() => editAnnouncement(announcement)}>Edit</button>
+                      <button className="text-button danger-text" type="button" onClick={() => setDeletingId(announcement.id)}>Delete</button>
+                    </>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </div>
       </div>
       <AdminNotificationBroadcast />
     </section>
@@ -899,7 +977,6 @@ function ActiveBookingsPrompt({ count, cancelableCount, onDismiss, onViewBooking
       if (event.target === event.currentTarget) onDismiss();
     }}>
       <section className="auth-dialog active-bookings-prompt" role="alertdialog" aria-modal="true" aria-labelledby="active-bookings-title" aria-describedby="active-bookings-message">
-        <span className="active-bookings-prompt-icon" aria-hidden="true">✦</span>
         <h2 id="active-bookings-title">You have {count} active bookings</h2>
         <p id="active-bookings-message">You may cancel bookings only before service starts. In-progress services cannot be cancelled; bookings awaiting payment review or refund support may also be unavailable.</p>
         {cancelMessage && <p className="active-bookings-cancel-message" role="status">{cancelMessage}</p>}
@@ -967,7 +1044,20 @@ function ServiceTimeSummary({ booking }) {
   );
 }
 
-function ProfilePage({ user, onUserUpdated, onBack, onSignOut, onAnnouncementChanged }) {
+function AccountSettingsButton({ onClick }) {
+  return <div className="account-settings-control">
+    <button className="account-settings-button" type="button" onClick={onClick} aria-label="Open settings" title="Settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <defs><linearGradient id="settings-gear-fill" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="var(--settings-gear-light)" /><stop offset=".52" stopColor="var(--settings-gear-mid)" /><stop offset="1" stopColor="var(--settings-gear-dark)" /></linearGradient></defs>
+        <path d="m19.4 15 .1.1a1.8 1.8 0 0 1-2.5 2.5l-.1-.1a1.8 1.8 0 0 0-3 .8v.2a1.8 1.8 0 0 1-3.6 0v-.2a1.8 1.8 0 0 0-3-.8l-.1.1a1.8 1.8 0 0 1-2.5-2.5l.1-.1a1.8 1.8 0 0 0-.8-3h-.2a1.8 1.8 0 0 1 0-3.6h.2a1.8 1.8 0 0 0 .8-3l-.1-.1a1.8 1.8 0 0 1 2.5-2.5l.1.1a1.8 1.8 0 0 0 3-.8v-.2a1.8 1.8 0 0 1 3.6 0v.2a1.8 1.8 0 0 0 3 .8l.1-.1a1.8 1.8 0 0 1 2.5 2.5l-.1.1a1.8 1.8 0 0 0 .8 3h.2a1.8 1.8 0 0 1 0 3.6h-.2a1.8 1.8 0 0 0-.8 3Z" />
+        <circle cx="12" cy="12" r="3" />
+      </svg>
+    </button>
+    <span className="account-settings-label" aria-hidden="true">Settings</span>
+  </div>;
+}
+
+function ProfilePage({ user, onUserUpdated, onBack, onSignOut, onAnnouncementChanged, onOpenSettings }) {
   const [name, setName] = useState(user.name || '');
   const [gender, setGender] = useState(user.gender || '');
   const [dateOfBirth, setDateOfBirth] = useState(user.dateOfBirth ? user.dateOfBirth.slice(0, 10) : '');
@@ -1052,6 +1142,7 @@ function ProfilePage({ user, onUserUpdated, onBack, onSignOut, onAnnouncementCha
         <div className="profile-page-heading">
           <div><h1>Your profile</h1></div>
         </div>
+        <AccountSettingsButton onClick={onOpenSettings} />
         <button className="button button-soft profile-signout" onClick={onSignOut}>Sign out</button>
       </div>
 
@@ -1212,10 +1303,10 @@ function UpiPaymentDialog({ booking, payment, onClose, onSubmitReference }) {
             : `Reference ${submittedReference} submitted. Your booking stays pending until an administrator verifies the credit in the bank account. Do not assume the payment is confirmed yet.`}</div>
         ) : (
           <form className="upi-reference-form" onSubmit={submit}>
-            <label>After paying, enter the 12-digit UPI reference number<input value={reference} onChange={(event) => setReference(event.target.value.replace(/\D/g, '').slice(0, 12))} inputMode="numeric" autoComplete="off" pattern="\d{12}" maxLength={12} placeholder="12-digit UPI reference" required /></label>
+            <label>After paying, enter the 10–12 digit UPI reference number<input value={reference} onChange={(event) => setReference(event.target.value.replace(/\D/g, '').slice(0, 12))} inputMode="numeric" autoComplete="off" pattern="\d{10,12}" minLength={10} maxLength={12} placeholder="10–12 digit UPI reference" required /></label>
             <p className="fine-print">Entering a reference does not verify payment. The booking will enter the queue only after the admin checks the actual bank transaction.</p>
             {error && <p className="form-error" role="alert">{error}</p>}
-            <button className="button button-primary full-width" type="submit" disabled={saving || reference.length !== 12}>{saving ? 'Submitting reference…' : 'Submit reference for verification'}</button>
+            <button className="button button-primary full-width" type="submit" disabled={saving || reference.length < 10}>{saving ? 'Submitting reference…' : 'Submit reference for verification'}</button>
           </form>
         )}
       </section>
@@ -1248,11 +1339,11 @@ function ConfirmedUpiReferenceForm({ booking, onSubmitted }) {
   return (
     <form className="orders-history-reference-form" onSubmit={submit}>
       <label>UPI reference not submitted
-        <input value={reference} onChange={(event) => setReference(event.target.value.replace(/\D/g, '').slice(0, 12))} inputMode="numeric" autoComplete="off" pattern="\d{12}" maxLength={12} placeholder="Enter 12-digit reference" required />
+        <input value={reference} onChange={(event) => setReference(event.target.value.replace(/\D/g, '').slice(0, 12))} inputMode="numeric" autoComplete="off" pattern="\d{10,12}" minLength={10} maxLength={12} placeholder="Enter 10–12 digit reference" required />
       </label>
       <p className="fine-print">Your payment and booking are already confirmed. Adding the reference only updates the booking record.</p>
       {error && <p className="form-error" role="alert">{error}</p>}
-      <button className="button button-soft button-small" type="submit" disabled={saving || reference.length !== 12}>{saving ? 'Saving reference…' : 'Add reference'}</button>
+      <button className="button button-soft button-small" type="submit" disabled={saving || reference.length < 10}>{saving ? 'Saving reference…' : 'Add reference'}</button>
     </form>
   );
 }
@@ -1413,9 +1504,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
                 <div><span>Service started</span><strong>{formatServiceTimestamp(booking.startedAt) || '—'}</strong></div>
                 <div><span>Service ended</span><strong>{formatServiceTimestamp(booking.completedAt) || (booking.status === 'in_service' ? 'In progress' : '—')}</strong></div>
                 {booking.estimatedWaitMinutes > 0 && <div><span>Estimated wait</span><strong>{formatWaitDuration(booking.estimatedWaitMinutes)}</strong></div>}
-                {booking.userUid && <div><span>Your UID</span><strong>{booking.userUid}</strong></div>}
-                {booking.ownerUid && <div><span>Your owner UID</span><strong>{booking.ownerUid}</strong></div>}
-                {!['user', 'customer'].includes(user.role) && customer && <div><span>Customer</span><strong>{customer.name || 'Customer'}{customer.uid ? ` · ${customer.uid}` : ''}{customer.contactPhone ? ` · ${customer.contactPhone}` : ''}</strong></div>}
+                {!['user', 'customer'].includes(user.role) && customer && <div><span>Customer</span><strong>{customer.name || 'Customer'}{user.role === 'admin' && customer.uid ? ` · ${customer.uid}` : ''}{customer.contactPhone ? ` · ${customer.contactPhone}` : ''}</strong></div>}
                 {user.role === 'admin' && salonOwner && <div><span>Salon owner</span><strong>{salonOwner.name || 'Owner'}{salonOwner.uid ? ` · ${salonOwner.uid}` : ''}</strong></div>}
                 {booking.upiReference && <div><span>UPI reference</span><strong>{booking.upiReference}</strong></div>}
                 {booking.rejectionReason && <div><span>Rejection reason</span><strong>{booking.rejectionReason}</strong></div>}
@@ -1473,7 +1562,7 @@ const salonToDraft = (salon) => ({
   })),
 });
 
-function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onBack, onSignOut }) {
+function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onBack, onSignOut, onOpenSettings }) {
   const [selectedId, setSelectedId] = useState(salons[0]?.id || '');
   const [creating, setCreating] = useState(false);
   const [editingSalon, setEditingSalon] = useState(false);
@@ -1624,12 +1713,15 @@ function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onB
         <div className="profile-page-heading">
           <div><h1>{creating || !selectedSalon ? 'Create your salon profile' : selectedSalon.name}</h1></div>
         </div>
+        <AccountSettingsButton onClick={onOpenSettings} />
         <button className="button button-soft profile-signout" onClick={onSignOut}>Sign out</button>
       </div>
 
-      <div className="salon-profile-account-uid panel-box">
-        <span>Your account UID</span>
-        <strong>{user.uid || 'Not assigned'}</strong>
+      <div className="salon-owner-account-details panel-box" aria-label="Owner account details">
+        <div><span>Account name</span><strong>{user.name || 'Not added'}</strong></div>
+        <div><span>Email</span><strong>{user.email || 'Not added'}</strong></div>
+        <div><span>Phone</span><strong>{user.contactPhone || user.phone || 'Not added'}</strong></div>
+        <div><span>UID</span><strong>{user.uid || 'Not assigned'}</strong></div>
       </div>
 
       {!loaded ? <LoadingState className="salon-profile-loading">Loading your salons…</LoadingState> : (
@@ -1859,9 +1951,10 @@ function SearchableAdminSelect({ label, value, options, placeholder, onChange, s
   );
 }
 
-function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) {
+function AdminManagement({ customers = [], salons = [], bookingFocus, onBookingFocusConsumed, onChanged, onConfirm }) {
   const [section, setSection] = useState('bookings');
   const [search, setSearch] = useState('');
+  const [bookingFocusId, setBookingFocusId] = useState(bookingFocus?.bookingId || '');
   const [activeFilter, setActiveFilter] = useState('');
   const [bookingStatus, setBookingStatus] = useState('');
   const [bookingCustomer, setBookingCustomer] = useState('');
@@ -1880,6 +1973,8 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
   const [createDraft, setCreateDraft] = useState(null);
   const [saving, setSaving] = useState(false);
   const requestIdRef = useRef(0);
+  const appliedBookingFocusRef = useRef(bookingFocus?.requestId || 0);
+  const focusedBookingRef = useRef(null);
   const createServiceList = useLoadMore(createDraft?.services || [], `create:${section}:${creating}`);
   const editServiceList = useLoadMore(draft?.services || [], `edit:${editingId}`);
 
@@ -1903,6 +1998,7 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
         if (activeFilter === 'closed') params.set('open', 'false');
       } else {
         endpoint += 'bookings';
+        if (bookingFocusId) params.set('bookingId', bookingFocusId);
         if (bookingStatus) params.set('status', bookingStatus);
         if (bookingCustomer) params.set('customerId', bookingCustomer);
         if (bookingSalon) params.set('salonId', bookingSalon);
@@ -1931,7 +2027,33 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
     } finally {
       if (requestId === requestIdRef.current) setLoading(false);
     }
-  }, [section, search, activeFilter, bookingStatus, bookingCustomer, bookingSalon, bookingFromDate, bookingToDate, page]);
+  }, [section, search, activeFilter, bookingStatus, bookingCustomer, bookingSalon, bookingFromDate, bookingToDate, bookingFocusId, page]);
+
+  useEffect(() => {
+    if (!bookingFocus?.bookingId || bookingFocus.requestId === appliedBookingFocusRef.current) return;
+    appliedBookingFocusRef.current = bookingFocus.requestId;
+    requestIdRef.current += 1;
+    setSection('bookings');
+    setSearch('');
+    setActiveFilter('');
+    setBookingFocusId(bookingFocus.bookingId);
+    setBookingStatus('');
+    setBookingCustomer('');
+    setBookingSalon('');
+    setBookingFromDate('');
+    setBookingToDate('');
+    setPage(1);
+    setPages(1);
+    setRecords([]);
+    setError('');
+  }, [bookingFocus?.bookingId, bookingFocus?.requestId]);
+
+  useEffect(() => {
+    if (bookingFocus?.bookingId !== bookingFocusId) return;
+    if (section !== 'bookings' || !bookingFocusId || !records.some((record) => (record.id || record._id) === bookingFocusId)) return;
+    focusedBookingRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    onBookingFocusConsumed(bookingFocus?.requestId);
+  }, [section, bookingFocusId, records, bookingFocus?.bookingId, bookingFocus?.requestId, onBookingFocusConsumed]);
 
   useEffect(() => {
     const timer = window.setTimeout(loadRecords, 250);
@@ -1946,6 +2068,9 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
 
   const switchSection = (nextSection) => {
     requestIdRef.current += 1;
+    if (nextSection !== 'bookings' && bookingFocusId && bookingFocus?.bookingId === bookingFocusId) {
+      onBookingFocusConsumed(bookingFocus?.requestId);
+    }
     setSection(nextSection);
     setPage(1);
     setRecords([]);
@@ -1961,6 +2086,7 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
     setBookingSalon('');
     setBookingFromDate('');
     setBookingToDate('');
+    setBookingFocusId('');
   };
 
   const updateDraft = (key, value) => setDraft((current) => ({ ...current, [key]: value }));
@@ -2193,6 +2319,26 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
     }
   };
 
+  const cancelUnreferencedUpiBooking = async (booking) => {
+    if (!await onConfirm({
+      title: 'Cancel this unpaid booking?',
+      message: 'This will cancel the booking because no UPI reference has been submitted. If the customer already paid, the advance is not automatically refundable.',
+      confirmLabel: 'Cancel booking',
+      danger: true,
+    })) return;
+    try {
+      const result = await api(`/api/admin/management/bookings/${booking._id}/payment-cancellation`, {
+        method: 'PATCH',
+      });
+      setMessage(result.message);
+      setError('');
+      await loadRecords(1);
+      onChanged();
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  };
+
   const rejectUpiPayment = async (booking) => {
     if (!await onConfirm({
       title: 'Reject payment reference?',
@@ -2308,7 +2454,11 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
           const recordId = record.id || record._id;
           const isEditing = editingId === recordId;
           return (
-            <article className={`panel-box admin-record-card ${section === 'bookings' ? 'admin-booking-record-card' : ''}`} key={recordId}>
+            <article
+              className={`panel-box admin-record-card ${section === 'bookings' ? 'admin-booking-record-card' : ''} ${section === 'salons' ? 'admin-salon-record-card' : ''} ${String(recordId) === bookingFocusId ? 'admin-booking-focused' : ''}`}
+              key={recordId}
+              ref={section === 'bookings' && String(recordId) === bookingFocusId ? focusedBookingRef : undefined}
+            >
               {section === 'customers' && <>
                 <div className="admin-record-summary"><div><strong>{record.name}</strong><span>UID: {record.uid || 'Pending assignment'}</span><span>{record.email || 'No email'}{record.phone ? ` · ${record.phone}` : ''}{record.contactPhone ? ` · Contact ${record.contactPhone}` : ''}</span><span>Account created: {record.createdAt ? new Date(record.createdAt).toLocaleString() : 'Unknown'}</span><span>Last updated: {record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'Unknown'}</span></div><div className="admin-record-badges"><span className="status-pill">Customer</span><span className={`status-pill ${record.isActive ? 'status-waiting' : 'status-cancelled'}`}>{record.isActive ? 'Active' : 'Blocked'}</span></div></div>
                 {isEditing ? (
@@ -2332,7 +2482,24 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
               </>}
 
               {section === 'salons' && <>
-                <div className="admin-record-summary"><div><strong>{record.name}</strong><span>{record.address}, {record.city}</span><span>Owner account: {record.ownerId?.name || 'No linked owner'}{record.ownerId?.email ? ` · ${record.ownerId.email}` : ''}{record.ownerId?.uid ? ` · UID: ${record.ownerId.uid}` : ''}</span><span>Owner account created: {record.ownerId?.createdAt ? new Date(record.ownerId.createdAt).toLocaleString() : 'Unknown'} · Last updated: {record.ownerId?.updatedAt ? new Date(record.ownerId.updatedAt).toLocaleString() : 'Unknown'}</span><span>Salon account created: {record.createdAt ? new Date(record.createdAt).toLocaleString() : 'Unknown'} · Last updated: {record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'Unknown'}</span><span>{(Array.isArray(record.services) ? record.services : []).map((service) => `${service.name} ${money(service.price)}`).join(' · ')}</span></div><div className="admin-record-badges"><span className="status-pill">{record.isApproved ? 'Approved' : 'Pending'}</span><span className={`status-pill ${record.isActive ? 'status-waiting' : 'status-cancelled'}`}>{record.isActive ? 'Active' : 'Blocked'}</span><span className="status-pill">{record.isOpen ? 'Open' : 'Closed'}</span></div></div>
+                <div className="admin-record-summary admin-salon-summary">
+                  <div className="admin-salon-summary-main">
+                    <div className="admin-salon-heading">
+                      <div><strong>{record.name}</strong><span>{record.address}, {record.city}</span></div>
+                      <div className="admin-record-badges admin-salon-badges">
+                        <span className="status-pill">{record.isApproved ? 'Approved' : 'Pending'}</span>
+                        <span className={`status-pill ${record.isActive ? 'status-waiting' : 'status-cancelled'}`}>{record.isActive ? 'Active' : 'Blocked'}</span>
+                        <span className="status-pill">{record.isOpen ? 'Open' : 'Closed'}</span>
+                      </div>
+                    </div>
+                    <div className="admin-salon-details">
+                      <div className="admin-salon-detail"><strong>Owner account</strong><span>{record.ownerId?.name || 'No linked owner'}{record.ownerId?.email ? ` · ${record.ownerId.email}` : ''}{record.ownerId?.uid ? ` · UID: ${record.ownerId.uid}` : ''}</span></div>
+                      <div className="admin-salon-detail"><strong>Owner account history</strong><span>Created: {record.ownerId?.createdAt ? new Date(record.ownerId.createdAt).toLocaleString() : 'Unknown'} · Updated: {record.ownerId?.updatedAt ? new Date(record.ownerId.updatedAt).toLocaleString() : 'Unknown'}</span></div>
+                      <div className="admin-salon-detail"><strong>Salon account history</strong><span>Created: {record.createdAt ? new Date(record.createdAt).toLocaleString() : 'Unknown'} · Updated: {record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'Unknown'}</span></div>
+                      <div className="admin-salon-detail admin-salon-services"><strong>Services &amp; prices</strong><span>{(Array.isArray(record.services) ? record.services : []).map((service) => `${service.name} ${money(service.price)}`).join(' · ')}</span></div>
+                    </div>
+                  </div>
+                </div>
                 {isEditing ? (
                   <form className="admin-record-editor" onSubmit={submitEdit}>
                     <div className="admin-editor-grid">
@@ -2353,7 +2520,7 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
                     </div>
                     <div className="admin-editor-actions"><button className="button button-primary button-small" disabled={saving}>Save salon</button><button type="button" className="text-button" onClick={() => { setEditingId(''); setDraft(null); }}>Cancel</button></div>
                   </form>
-                ) : <div className="admin-record-actions"><button className="button button-soft button-small" onClick={() => startEdit(record)}>Edit</button><button className="button button-soft button-small" onClick={async () => { try { const result = await api(`/api/admin/management/salons/${recordId}`, { method: 'PATCH', body: JSON.stringify({ isActive: !record.isActive }) }); announce(result); } catch (requestError) { setError(requestError.message); } }}>{record.isActive ? 'Block salon' : 'Unblock salon'}</button><button className="text-button danger-text" onClick={() => deleteRecord(record)}>Delete</button></div>}
+                ) : <div className="admin-record-actions admin-salon-actions"><button className="button button-soft button-small" onClick={() => startEdit(record)}>Edit</button><button className="button button-soft button-small" onClick={async () => { try { const result = await api(`/api/admin/management/salons/${recordId}`, { method: 'PATCH', body: JSON.stringify({ isActive: !record.isActive }) }); announce(result); } catch (requestError) { setError(requestError.message); } }}>{record.isActive ? 'Block salon' : 'Unblock salon'}</button><button className="text-button danger-text" onClick={() => deleteRecord(record)}>Delete</button></div>}
               </>}
 
               {section === 'bookings' && <>
@@ -2380,7 +2547,7 @@ function AdminManagement({ customers = [], salons = [], onChanged, onConfirm }) 
                   </div>
                   <div className="admin-record-badges"><span className={`status-pill status-${record.status || 'unknown'}`}>{bookingStatusLabel(record.status)}</span><span className="status-pill">{paymentStatusLabel(record.paymentStatus, record.status)}</span></div>
                 </div>
-                <div className="admin-record-actions"><span className="admin-booking-amount">{record.status === 'cancelled' ? `${money(record.paymentAmount)} advance payment cancelled · services ${money(record.total)}` : record.paymentStatus === 'paid' ? `${money(record.paymentAmount)} advance payment received · services ${money(record.total)}` : `${money(record.paymentAmount)} advance payment pending · services ${money(record.total)}`}</span>{record.paymentMethod === 'upi_manual' && record.status === 'pending_payment' && <><button className="button button-primary button-small" onClick={() => confirmUpiPayment(record)}>Confirm payment &amp; slot</button>{record.upiReference && <button className="button button-soft button-small" onClick={() => rejectUpiPayment(record)}>Reject reference</button>}</>}{record.status === 'waiting' && <button className="button button-primary button-small" onClick={() => updateBookingStatus(record, 'in_service')}>Start service</button>}{record.status === 'in_service' && <button className="button button-soft button-small" onClick={() => updateBookingStatus(record, 'completed')}>Complete service</button>}</div>
+                <div className="admin-record-actions"><span className="admin-booking-amount">{record.status === 'cancelled' ? `${money(record.paymentAmount)} advance payment cancelled · services ${money(record.total)}` : record.paymentStatus === 'paid' ? `${money(record.paymentAmount)} advance payment received · services ${money(record.total)}` : `${money(record.paymentAmount)} advance payment pending · services ${money(record.total)}`}</span>{record.paymentMethod === 'upi_manual' && record.status === 'pending_payment' && record.paymentStatus === 'pending' && <><button className="button button-primary button-small" onClick={() => confirmUpiPayment(record)}>Confirm payment &amp; slot</button>{record.upiReference ? <button className="button button-soft button-small" onClick={() => rejectUpiPayment(record)}>Reject reference</button> : <button className="button button-soft button-small danger-text" onClick={() => cancelUnreferencedUpiBooking(record)}>Cancel booking</button>}</>}{record.status === 'waiting' && <button className="button button-primary button-small" onClick={() => updateBookingStatus(record, 'in_service')}>Start service</button>}{record.status === 'in_service' && <button className="button button-soft button-small" onClick={() => updateBookingStatus(record, 'completed')}>Complete service</button>}</div>
               </>}
             </article>
           );
@@ -2965,7 +3132,13 @@ function MessagesPage({
 
   const selectedChatParticipant = activeConversation?.participant || selectedRecipient;
   const mobileNumber = selectedChatParticipant?.contactPhone || selectedChatParticipant?.phone || '';
-  const phoneHref = getTelHref(mobileNumber);
+  const salonContacts = selectedChatParticipant?.salonContacts || [];
+  const salonProfiles = selectedChatParticipant?.role === 'owner'
+    ? selectedChatParticipant.salonProfiles || []
+    : [];
+  const salonCallContact = salonContacts.find((contact) => contact.phone);
+  const callNumber = mobileNumber || salonCallContact?.phone || '';
+  const phoneHref = getTelHref(callNumber);
   const ownerBlockedSalonIds = selectedChatParticipant?.ownerBlockedSalonIds || [];
   const canShowParticipantPhone = user.role === 'admin' ||
     (user.role === 'user' && selectedChatParticipant?.role === 'owner');
@@ -3033,7 +3206,13 @@ function MessagesPage({
             {recipientLoading && <small className="muted"><span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />Searching…</small>}
             {!!recipients.length && <div className="messages-recipient-results">{recipients.map((recipient) => {
               const details = user.role === 'admin'
-                ? [recipient.uid, recipient.email, recipient.contactPhone || recipient.phone].filter(Boolean).join(' · ')
+                ? [
+                  recipient.uid,
+                  recipient.email,
+                  recipient.contactPhone || recipient.phone,
+                  ...(recipient.salonNames || []).map((salonName) => `Salon: ${salonName}`),
+                  ...(recipient.salonContacts || []).map((contact) => `${contact.salonName}: ${contact.phone}`),
+                ].filter(Boolean).join(' · ')
                 : '';
               return <button type="button" key={recipient._id || recipient.id} onClick={() => {
                 setConversationId('');
@@ -3096,12 +3275,13 @@ function MessagesPage({
                 <div className="messages-chat-details">
                   <small>Email: {selectedChatParticipant?.email || 'Not available'}</small>
                   {user.role === 'admin' && <small>UID: {selectedChatParticipant?.uid || 'Not available'}</small>}
-                  {canShowParticipantPhone && <small>Mobile: {mobileNumber || 'Not available'}</small>}
+                  {canShowParticipantPhone && <small>Phone: {callNumber || 'Not available'}</small>}
+                  {['admin', 'user'].includes(user.role) && selectedChatParticipant?.salonNames?.length > 0 && <small>Salon: {selectedChatParticipant.salonNames.join(', ')}</small>}
                 </div>
               </div>
               <div className="messages-chat-actions">
                 {canOfferCall && (phoneHref
-                  ? <a className="messages-action-icon messages-call-icon" href={phoneHref} aria-label={`Call ${selectedChatParticipant.name}`} title={`Call ${selectedChatParticipant.name}`}>
+                  ? <a className="messages-action-icon messages-call-icon" href={phoneHref} aria-label={`Call ${mobileNumber ? selectedChatParticipant.name : salonCallContact?.salonName || selectedChatParticipant.name}`} title={`Call ${mobileNumber ? selectedChatParticipant.name : salonCallContact?.salonName || selectedChatParticipant.name}`}>
                     <PhoneIcon />
                   </a>
                   : <button className="messages-action-icon messages-call-icon" type="button" aria-label="Phone number unavailable" title="No phone number is saved for this account" disabled>
@@ -3110,6 +3290,19 @@ function MessagesPage({
                 {user.role === 'admin' && selectedChatParticipant && <button className="messages-action-button" type="button" onClick={changeAdminBlock}>
                   {selectedChatParticipant.isActive === false ? 'Unblock account' : 'Block account'}
                 </button>}
+                {['admin', 'user'].includes(user.role) && salonProfiles.length > 0 && <span className="messages-salon-profile-links">
+                  {salonProfiles.map((salon) => <a
+                    className="messages-salon-profile-link"
+                    href={getSalonProfileUrl(salon.id)}
+                    key={salon.id}
+                    aria-label={`Book an appointment at ${salon.name}`}
+                    title={`Open ${salon.name} booking profile`}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10h16v10H4zM3 10l2-6h14l2 6M8 20v-6h4v6M15 14h2" /></svg>
+                    <span>{salonProfiles.length === 1 ? 'Book this salon' : `Book ${salon.name}`}</span>
+                    <span aria-hidden="true">→</span>
+                  </a>)}
+                </span>}
                 {isOwnerCustomerConversation && ownerSalons.length > 0 && <div className="messages-owner-block">
                   <select aria-label="Select salon for customer block" value={ownerBlockSalonId} onChange={(event) => setOwnerBlockSalonId(event.target.value)}>
                     {ownerSalons.map((salon) => <option value={salon.id} key={salon.id}>{salon.name}</option>)}
@@ -3186,29 +3379,105 @@ function MessagesPage({
   );
 }
 
-function NotificationsPage({ onUnreadChange }) {
+function NotificationUpiReferenceForm({ bookingId, onSubmit, onCancel }) {
+  const [reference, setReference] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+
+  const submit = async (event) => {
+    event.preventDefault();
+    setSaving(true);
+    setError('');
+    try {
+      await onSubmit(bookingId, reference);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const cancel = async () => {
+    setCancelling(true);
+    setError('');
+    try {
+      await onCancel(bookingId);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  return (
+    <form className="notification-upi-reference-form" onSubmit={submit}>
+      <label htmlFor={`upi-reference-${bookingId}`}>Enter your UPI payment reference (10–12 digits)
+        <input id={`upi-reference-${bookingId}`} value={reference} onChange={(event) => setReference(event.target.value.replace(/\D/g, '').slice(0, 12))} inputMode="numeric" autoComplete="off" pattern="\d{10,12}" minLength={10} maxLength={12} placeholder="10–12 digit reference" required />
+      </label>
+      <p className="fine-print">Sending the reference does not confirm payment; the administrator must verify it. Only cancel if you have not paid. Any UPI advance already paid is not automatically refundable.</p>
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="notification-upi-reference-actions">
+        <button className="button button-primary button-small" type="submit" disabled={saving || cancelling || reference.length < 10}>{saving ? 'Sending…' : 'Send reference'}</button>
+        <button className="button button-soft button-small notification-cancel-booking" type="button" onClick={cancel} disabled={saving || cancelling}>{cancelling ? 'Cancelling…' : 'Cancel booking'}</button>
+      </div>
+    </form>
+  );
+}
+
+function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking, onSubmitUpiReference, onCancelBooking }) {
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [now, setNow] = useState(Date.now());
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pagination, setPagination] = useState(null);
+  const [view, setView] = useState('all');
+  const [focusNotificationId, setFocusNotificationId] = useState('');
+  const [highlightedNotificationId, setHighlightedNotificationId] = useState('');
+  const [pendingStarIds, setPendingStarIds] = useState(() => new Set());
 
-  const loadNotifications = useCallback(async () => {
+  const loadNotifications = useCallback(async (requestedPage = page) => {
     try {
-      const result = await api('/api/notifications');
+      const query = isAdmin
+        ? `?page=${requestedPage}&limit=20${view === 'starred' ? '&view=starred' : ''}`
+        : '';
+      const result = await api(`/api/notifications${query}`);
       setNotifications(result.notifications || []);
+      setUnreadCount(result.unreadCount || 0);
+      setPagination(result.pagination || null);
+      if (result.pagination?.page && result.pagination.page !== page) setPage(result.pagination.page);
       onUnreadChange(result.unreadCount || 0);
     } catch (requestError) {
       setError(requestError.message);
     } finally {
       setLoading(false);
     }
-  }, [onUnreadChange]);
+  }, [isAdmin, onUnreadChange, page, view]);
 
   useEffect(() => {
-    loadNotifications();
+    loadNotifications(page);
     const timer = window.setInterval(loadNotifications, 20_000);
     return () => window.clearInterval(timer);
-  }, [loadNotifications]);
+  }, [loadNotifications, page]);
+
+  useEffect(() => {
+    if (!focusNotificationId || loading || view !== 'all') return undefined;
+    const target = document.getElementById(`notification-${focusNotificationId}`);
+    if (!target) return undefined;
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    target.focus({ preventScroll: true });
+    setHighlightedNotificationId(focusNotificationId);
+    setFocusNotificationId('');
+    return undefined;
+  }, [focusNotificationId, loading, notifications, view]);
+
+  useEffect(() => {
+    if (!highlightedNotificationId) return undefined;
+    const timer = window.setTimeout(() => setHighlightedNotificationId(''), 2500);
+    return () => window.clearTimeout(timer);
+  }, [highlightedNotificationId]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -3233,12 +3502,75 @@ function NotificationsPage({ onUnreadChange }) {
     }
   };
 
+  const toggleStar = async (notification) => {
+    if (pendingStarIds.has(notification.id)) return;
+    setPendingStarIds((current) => new Set(current).add(notification.id));
+    try {
+      await api(`/api/notifications/${notification.id}/star`, {
+        method: 'PATCH',
+        body: JSON.stringify({ starred: !notification.starredAt }),
+      });
+      await loadNotifications(page);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setPendingStarIds((current) => {
+        const next = new Set(current);
+        next.delete(notification.id);
+        return next;
+      });
+    }
+  };
+
+  const openGeneralNotification = async (notification) => {
+    try {
+      const result = await api(`/api/notifications/${notification.id}/position?limit=20`);
+      setLoading(true);
+      setNotifications([]);
+      setPagination(null);
+      setView('all');
+      setPage(result.page);
+      setFocusNotificationId(notification.id);
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  };
+
+  const changeView = (nextView) => {
+    setLoading(true);
+    setNotifications([]);
+    setPagination(null);
+    setPage(1);
+    setView(nextView);
+  };
+
+  const openBookingNotification = (notification) => {
+    if (!notification.bookingId || !onOpenBooking) return;
+    if (!notification.readAt) markRead(notification.id);
+    onOpenBooking(notification.bookingId);
+  };
+
+  const submitBookingReference = async (bookingId, reference) => {
+    await onSubmitUpiReference(bookingId, reference);
+    await loadNotifications();
+  };
+
+  const cancelBookingFromNotification = async (bookingId) => {
+    const cancelled = await onCancelBooking(bookingId);
+    if (!cancelled) throw new Error('The booking could not be cancelled. Please try again.');
+    await loadNotifications();
+  };
+
   return (
     <section className="notifications-page">
-      <div className="messages-page-heading"><div><span className="eyebrow">Account updates</span><h1>Notifications</h1></div>{notifications.some((item) => !item.readAt) && <button className="button button-soft button-small" type="button" onClick={markAllRead}>Mark all read</button>}</div>
+      <div className="messages-page-heading"><div><span className="eyebrow">Account updates</span><h1>Notifications</h1></div>{unreadCount > 0 && <button className="button button-soft button-small" type="button" onClick={markAllRead}>Mark all read</button>}</div>
+      {isAdmin && <div className="notification-tabs" role="tablist" aria-label="Notification lists">
+        <button type="button" role="tab" aria-selected={view === 'all'} className={view === 'all' ? 'active' : ''} onClick={() => changeView('all')}>All notifications</button>
+        <button type="button" role="tab" aria-selected={view === 'starred'} className={view === 'starred' ? 'active' : ''} onClick={() => changeView('starred')}><span aria-hidden="true">★</span> Starred</button>
+      </div>}
       {error && <div className="alert" role="alert">{error}</div>}
       {loading && <LoadingState className="notifications-loading">Loading notifications…</LoadingState>}
-      {!loading && !notifications.length && <div className="panel-box profile-empty"><h3>You’re all caught up</h3><p className="muted">Important booking updates will appear here.</p></div>}
+      {!loading && !notifications.length && <div className="panel-box profile-empty"><h3>{view === 'starred' ? 'No starred notifications' : 'You’re all caught up'}</h3><p className="muted">{view === 'starred' ? 'Star an admin notification to keep it easy to find.' : 'Important booking updates will appear here.'}</p></div>}
       <div className="notifications-list">{notifications.map((notification) => {
         const details = notification.details || {};
         const createdAt = new Date(notification.createdAt).getTime();
@@ -3246,27 +3578,148 @@ function NotificationsPage({ onUnreadChange }) {
         const remainingSeconds = Number.isFinite(details.estimatedWaitMinutes)
           ? Math.max(0, Math.ceil(details.estimatedWaitMinutes * 60 - elapsedSeconds))
           : null;
-        return <article className={`notification-card panel-box ${notification.readAt ? '' : 'unread'}`} key={notification.id}>
+        return <article
+          id={`notification-${notification.id}`}
+          tabIndex={-1}
+          className={`notification-card panel-box ${notification.readAt ? '' : 'unread'} ${highlightedNotificationId === notification.id ? 'reference-target' : ''}`}
+          key={notification.id}
+        >
           <span className="notification-icon" aria-hidden="true">◷</span>
           <div className="notification-card-content">
-            <h2>{notification.title}</h2>
-            <p>{notification.message}</p>
-            {(details.salonName || details.services?.length || Number.isFinite(details.total) || remainingSeconds !== null) && <div className="notification-details">
-              {details.salonName && <span><strong>Salon</strong>{details.salonName}{[details.salonAddress, details.salonCity].filter(Boolean).join(', ') && <small>{[details.salonAddress, details.salonCity].filter(Boolean).join(', ')}</small>}</span>}
-              {!!details.services?.length && <span><strong>Selected services</strong>{details.services.map((service) => `${service.name}${Number.isFinite(service.price) ? ` · ${money(service.price)}` : ''}${Number.isFinite(service.durationMinutes) ? ` · ${service.durationMinutes} min` : ''}`).join(' · ')}</span>}
-              {Number.isFinite(details.total) && <span><strong>Service total</strong>{money(details.total)}</span>}
-              {Number.isFinite(details.queuePosition) && <span><strong>Queue</strong>Position {details.queuePosition} · {details.peopleAhead || 0} {details.peopleAhead === 1 ? 'person' : 'people'} ahead</span>}
-              {remainingSeconds !== null && <span className="notification-countdown"><strong>Estimated time until your turn</strong><b>{formatClockDuration(remainingSeconds)}</b></span>}
-              {(details.salonEmail || details.salonPhone) && <span><strong>Salon owner contact</strong><span className="notification-contact">{details.salonEmail && <a href={`mailto:${details.salonEmail}`}>{details.salonEmail}</a>}{details.salonPhone && <a href={`tel:${details.salonPhone}`}>{details.salonPhone}</a>}</span></span>}
+            <div className="notification-title-row">
+              <h2>{notification.title}</h2>
+              {isAdmin && <button
+                className={`notification-star-button ${notification.starredAt ? 'is-starred' : ''}`}
+                type="button"
+                disabled={pendingStarIds.has(notification.id)}
+                aria-label={notification.starredAt ? 'Remove notification from starred' : 'Star notification'}
+                aria-pressed={Boolean(notification.starredAt)}
+                title={notification.starredAt ? 'Unstar notification' : 'Star notification'}
+                onClick={() => toggleStar(notification)}
+              >{notification.starredAt ? '★' : '☆'}</button>}
+            </div>
+            <p>{getNotificationPanelMessage(notification, isAdmin)}</p>
+            {(details.customerName || (isAdmin && details.customerUid) || details.upiReference || Number.isFinite(details.paymentAmount) || details.salonName || details.services?.length || Number.isFinite(details.total) || remainingSeconds !== null) && <div className="notification-details">
+              {details.customerName && <span><strong>Customer</strong>{details.customerName}</span>}
+              {isAdmin && details.customerUid && <span><strong>Customer UID</strong>{details.customerUid}</span>}
+              {details.salonName && <span className="notification-detail-wide"><strong>Salon</strong>{details.salonName}{[details.salonAddress, details.salonCity].filter(Boolean).join(', ') && <small>{[details.salonAddress, details.salonCity].filter(Boolean).join(', ')}</small>}</span>}
+              {!!details.services?.length && <span className="notification-detail-wide"><strong>Services</strong>{details.services.map((service) => `${service.name}${Number.isFinite(service.price) ? ` · ${money(service.price)}` : ''}${Number.isFinite(service.durationMinutes) ? ` · ${service.durationMinutes} min` : ''}`).join(' · ')}</span>}
+              {Number.isFinite(details.total) && <span><strong>Total</strong>{money(details.total)}</span>}
+              {Number.isFinite(details.paymentAmount) && <span><strong>UPI advance</strong>{money(details.paymentAmount)}</span>}
+              {details.upiReference && <span className="notification-detail-wide"><strong>UPI reference</strong>{details.upiReference}</span>}
+              {Number.isFinite(details.queuePosition) && <span className="notification-detail-wide"><strong>Queue</strong>Position {details.queuePosition} · {details.peopleAhead || 0} {details.peopleAhead === 1 ? 'person' : 'people'} ahead</span>}
+              {remainingSeconds !== null && <span className="notification-countdown notification-detail-wide"><strong>Wait estimate</strong><b>{formatClockDuration(remainingSeconds)}</b></span>}
+              {(details.salonEmail || details.salonPhone) && <span className="notification-detail-wide"><strong>Owner contact</strong><span className="notification-contact">{details.salonEmail && <a href={`mailto:${details.salonEmail}`}>{details.salonEmail}</a>}{details.salonPhone && <a href={`tel:${details.salonPhone}`}>{details.salonPhone}</a>}</span></span>}
             </div>}
             <div className="notification-card-footer">
               <time>{new Date(notification.createdAt).toLocaleString()}</time>
               {details.mapUrl && <a className="button button-soft button-small" href={details.mapUrl} target="_blank" rel="noopener noreferrer">Locate on map</a>}
+              {isAdmin && ['booking_created', 'upi_reference_submitted'].includes(notification.type) && notification.bookingId && <button className="button button-soft button-small notification-booking-link" type="button" onClick={() => openBookingNotification(notification)} aria-label="Open booking in admin management">Open booking <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg></button>}
+              {isAdmin && view === 'starred' && notification.starredAt && <button className="button button-soft button-small notification-reference-link" type="button" onClick={() => openGeneralNotification(notification)} aria-label="Go to this notification in all notifications" title="Find in all notifications"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg></button>}
             </div>
+            {isCustomer && notification.type === 'upi_reference_required' && notification.bookingId && <NotificationUpiReferenceForm bookingId={notification.bookingId} onSubmit={submitBookingReference} onCancel={cancelBookingFromNotification} />}
           </div>
           {!notification.readAt && <button className="text-button" type="button" onClick={() => markRead(notification.id)}>Mark read</button>}
         </article>;
       })}</div>
+      {isAdmin && pagination?.pages > 1 && <div className="notification-pagination">
+        <button className="button button-soft button-small" type="button" disabled={!pagination.hasPreviousPage || loading} onClick={() => setPage((current) => Math.max(1, current - 1))}>Previous</button>
+        <span>Page {pagination.page} of {pagination.pages} · {pagination.total} {view === 'starred' ? 'starred' : 'notifications'}</span>
+        <button className="button button-soft button-small" type="button" disabled={!pagination.hasNextPage || loading} onClick={() => setPage((current) => current + 1)}>Next</button>
+      </div>}
+    </section>
+  );
+}
+
+function SettingsPage({ settings, storageError, onChange, onReset, onBack }) {
+  const setSetting = (key) => (event) => onChange(key, event.target.checked);
+  const setSystemTheme = (event) => {
+    const theme = event.target.checked
+      ? 'system'
+      : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'night' : 'day');
+    onChange('theme', theme);
+  };
+  return (
+    <section className="settings-page">
+      <header className="settings-page-heading">
+        <button className="button button-soft button-small settings-back-button" type="button" onClick={onBack}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5m7 7-7-7 7-7" /></svg>
+          Account
+        </button>
+        <div><h1>Settings</h1><p>Personalize how the app looks and feels on this device.</p></div>
+      </header>
+
+      {storageError && <p className="settings-storage-message" role="status">{storageError}</p>}
+
+      <div className="settings-grid">
+        <section className="panel-box settings-panel settings-appearance-panel">
+          <div className="settings-panel-heading"><div><h2>Appearance</h2><p>Choose your atmosphere and accent.</p></div></div>
+          <div className="settings-field">
+            <h3>Theme mode</h3>
+            <div className="settings-theme-choices" role="group" aria-label="Theme mode">
+              <button className={`settings-theme-choice ${settings.theme === 'day' ? 'selected' : ''}`} type="button" aria-pressed={settings.theme === 'day'} onClick={() => onChange('theme', 'day')}>
+                <span className="settings-theme-symbol day-symbol" aria-hidden="true">☀</span><span><strong>Day</strong><small>Bright and airy</small></span>
+              </button>
+              <button className={`settings-theme-choice ${settings.theme === 'night' ? 'selected' : ''}`} type="button" aria-pressed={settings.theme === 'night'} onClick={() => onChange('theme', 'night')}>
+                <span className="settings-theme-symbol night-symbol" aria-hidden="true">☾</span><span><strong>Night</strong><small>Soft on the eyes</small></span>
+              </button>
+            </div>
+            <label className="settings-toggle settings-system-theme-toggle">
+              <span className="settings-toggle-copy"><strong>Follow device appearance</strong><small>Switch between Day and Night when your device theme changes.</small></span>
+              <input type="checkbox" checked={settings.theme === 'system'} onChange={setSystemTheme} />
+              <span className="settings-switch" aria-hidden="true" />
+            </label>
+          </div>
+          <div className="settings-field">
+            <h3>Accent color</h3>
+            <div className="settings-accent-choices" role="group" aria-label="Accent color">
+              {[
+                ['rose', 'Rose', '#d94d6b'],
+                ['violet', 'Violet', '#8256b5'],
+                ['ocean', 'Ocean', '#247d98'],
+              ].map(([value, label, color]) => <button
+                key={value}
+                className={`settings-accent-choice ${settings.accent === value ? 'selected' : ''}`}
+                type="button"
+                aria-pressed={settings.accent === value}
+                onClick={() => onChange('accent', value)}
+              ><span style={{ '--settings-swatch': color }} aria-hidden="true" />{label}</button>)}
+            </div>
+          </div>
+        </section>
+
+        <section className="panel-box settings-panel">
+          <div className="settings-panel-heading"><span className="settings-panel-icon comfort-icon" aria-hidden="true">Aa</span><div><h2>Comfort &amp; focus</h2><p>Adjust reading, contrast and motion.</p></div></div>
+          <div className="settings-field">
+            <h3>Text size</h3>
+            <div className="settings-size-choices" role="group" aria-label="Text size">
+              <button className={settings.textSize === 'standard' ? 'selected' : ''} type="button" aria-pressed={settings.textSize === 'standard'} onClick={() => onChange('textSize', 'standard')}>Standard</button>
+              <button className={settings.textSize === 'large' ? 'selected' : ''} type="button" aria-pressed={settings.textSize === 'large'} onClick={() => onChange('textSize', 'large')}>Larger text</button>
+            </div>
+          </div>
+          <label className="settings-toggle">
+            <span className="settings-toggle-copy"><strong>Reduce motion</strong><small>Limit decorative movement and smooth scrolling.</small></span>
+            <input type="checkbox" checked={settings.reduceMotion} onChange={setSetting('reduceMotion')} />
+            <span className="settings-switch" aria-hidden="true" />
+          </label>
+          <label className="settings-toggle">
+            <span className="settings-toggle-copy"><strong>Enhanced contrast</strong><small>Strengthen text, borders and keyboard focus outlines.</small></span>
+            <input type="checkbox" checked={settings.highContrast} onChange={setSetting('highContrast')} />
+            <span className="settings-switch" aria-hidden="true" />
+          </label>
+          <label className="settings-toggle">
+            <span className="settings-toggle-copy"><strong>Compact salon cards</strong><small>Show more salons with less scrolling.</small></span>
+            <input type="checkbox" checked={settings.compactCards} onChange={setSetting('compactCards')} />
+            <span className="settings-switch" aria-hidden="true" />
+          </label>
+        </section>
+
+        <section className="settings-note">
+          <span aria-hidden="true">▣</span>
+          <p><strong>Your preferences stay on this device.</strong> They do not change your account details or other people’s experience.</p>
+          <button className="text-button settings-reset-button" type="button" onClick={onReset}>Restore defaults</button>
+        </section>
+      </div>
     </section>
   );
 }
@@ -3432,6 +3885,8 @@ function App() {
   const [bookingPanelOpen, setBookingPanelOpen] = useState(false);
   const [user, setUser] = useState(null);
   const [page, setPage] = useState(getPageFromLocation);
+  const [appSettingsState, setAppSettingsState] = useState(loadAppSettings);
+  const appSettings = appSettingsState.settings;
   const [salonSearchOpen, setSalonSearchOpen] = useState(false);
   const [activeConversationId, setActiveConversationId] = useState('');
   const [unreadMessages, setUnreadMessages] = useState(0);
@@ -3454,9 +3909,11 @@ function App() {
   const [appointmentDate, setAppointmentDate] = useState(() => getLocalDateString());
   const [bookings, setBookings] = useState([]);
   const [upiPayment, setUpiPayment] = useState(null);
+  const [upiReturnAttention, setUpiReturnAttention] = useState(false);
   const [nonRefundableNoticeOpen, setNonRefundableNoticeOpen] = useState(false);
   const [confirmation, setConfirmation] = useState(null);
   const confirmationResolverRef = useRef(null);
+  const upiWasHiddenRef = useRef(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [announcementInfo, setAnnouncementInfo] = useState({ hasActiveAnnouncement: false, announcement: null });
   const [announcementLoadError, setAnnouncementLoadError] = useState('');
@@ -3465,6 +3922,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState(null);
   const [adminDashboardTab, setAdminDashboardTab] = useState('dashboard');
+  const [adminBookingFocus, setAdminBookingFocus] = useState({ bookingId: '', requestId: 0 });
   const [activeBookingsPromptOpen, setActiveBookingsPromptOpen] = useState(false);
   const [activeBookingsPromptCount, setActiveBookingsPromptCount] = useState(0);
   const [period, setPeriod] = useState('month');
@@ -3485,7 +3943,6 @@ function App() {
   const [rejectionReasonCode, setRejectionReasonCode] = useState('no_show');
   const [rejectionDetails, setRejectionDetails] = useState('');
   const [ownerBookingHistory, setOwnerBookingHistory] = useState([]);
-  const [ownerAccountUid, setOwnerAccountUid] = useState('');
   const [showSalonForm, setShowSalonForm] = useState(false);
   const [messageSalonId, setMessageSalonId] = useState('');
   const [messageBookingId, setMessageBookingId] = useState('');
@@ -3530,6 +3987,45 @@ function App() {
     setBookingPanelOpen(false);
     bookingTriggerRef.current?.focus();
   }, []);
+
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+    const applyTheme = () => {
+      root.dataset.theme = appSettings.theme === 'system'
+        ? (systemTheme.matches ? 'night' : 'day')
+        : appSettings.theme;
+    };
+    applyTheme();
+    if (appSettings.theme === 'system') systemTheme.addEventListener('change', applyTheme);
+    root.dataset.accent = appSettings.accent;
+    root.dataset.textSize = appSettings.textSize;
+    root.dataset.reduceMotion = String(appSettings.reduceMotion);
+    root.dataset.compactCards = String(appSettings.compactCards);
+    root.dataset.highContrast = String(appSettings.highContrast);
+    try {
+      window.localStorage.setItem(APP_SETTINGS_KEY, JSON.stringify(appSettings));
+      setAppSettingsState((current) => current.error ? { ...current, error: '' } : current);
+    } catch {
+      setAppSettingsState((current) => ({
+        ...current,
+        error: 'Could not save preferences. Your changes will last for this visit only.',
+      }));
+    }
+    return () => {
+      if (appSettings.theme === 'system') systemTheme.removeEventListener('change', applyTheme);
+    };
+  }, [appSettings]);
+
+  const changeAppSetting = (key, value) => {
+    setAppSettingsState((current) => ({
+      ...current,
+      settings: { ...current.settings, [key]: value },
+    }));
+  };
+  const resetAppSettings = () => {
+    setAppSettingsState((current) => ({ ...current, settings: { ...DEFAULT_APP_SETTINGS } }));
+  };
 
   useEffect(() => {
     if (!bookingPanelOpen) return undefined;
@@ -3587,6 +4083,81 @@ function App() {
       setError(requestError.message);
     }
   }, [user?.id, user?.isActive]);
+
+  const pendingUpiBookingIds = bookings
+    .filter((booking) =>
+      booking.paymentMethod === 'upi_manual' &&
+      booking.paymentStatus === 'pending' &&
+      booking.status === 'pending_payment' &&
+      !booking.upiReference
+    )
+    .map((booking) => String(booking._id || booking.id));
+  if (
+    upiPayment?.booking?.paymentMethod === 'upi_manual' &&
+    upiPayment.booking.paymentStatus === 'pending' &&
+    upiPayment.booking.status === 'pending_payment' &&
+    !upiPayment.booking.upiReference
+  ) {
+    pendingUpiBookingIds.push(String(upiPayment.booking._id || upiPayment.booking.id));
+  }
+  const pendingUpiBookingKey = [...new Set(pendingUpiBookingIds)].sort().join('|');
+
+  useEffect(() => {
+    if (!upiPayment || upiPayment.booking.upiReference) {
+      upiWasHiddenRef.current = false;
+      return undefined;
+    }
+
+    const showReturnAttention = () => {
+      if (!upiWasHiddenRef.current) return;
+      upiWasHiddenRef.current = false;
+      setUpiReturnAttention(true);
+      notify('Welcome back. Tap the highlighted notifications bell to submit your UPI reference.');
+      refreshNavigationBadges();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        upiWasHiddenRef.current = true;
+      } else {
+        showReturnAttention();
+      }
+    };
+    const handleWindowBlur = () => {
+      upiWasHiddenRef.current = true;
+    };
+    const handleWindowFocus = () => {
+      if (document.visibilityState === 'visible') showReturnAttention();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('focus', handleWindowFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('focus', handleWindowFocus);
+      upiWasHiddenRef.current = false;
+    };
+  }, [upiPayment?.booking?.id, upiPayment?.booking?.upiReference, notify, refreshNavigationBadges]);
+
+  useEffect(() => {
+    if (
+      !sessionReady ||
+      !['user', 'customer'].includes(user?.role) ||
+      !pendingUpiBookingKey
+    ) {
+      setUpiReturnAttention(false);
+      return undefined;
+    }
+
+    setUpiReturnAttention(true);
+    const timer = window.setInterval(() => {
+      notify('Your booking is waiting for its UPI reference. Tap the highlighted bell to send it or cancel the booking.');
+      setUpiReturnAttention(true);
+      refreshNavigationBadges();
+    }, 35_000);
+    return () => window.clearInterval(timer);
+  }, [sessionReady, user?.id, user?.role, pendingUpiBookingKey, notify, refreshNavigationBadges]);
 
   useEffect(() => {
     const handleAccountRestricted = () => {
@@ -3840,7 +4411,6 @@ function App() {
       if (Number.isFinite(result.serverClockOffsetMs)) setServerClockOffsetMs(result.serverClockOffsetMs);
       setBlockedCustomers(Array.isArray(result.blockedCustomers) ? result.blockedCustomers : []);
       setOwnerBookingHistory(Array.isArray(result.bookings) ? result.bookings : []);
-      setOwnerAccountUid(result.accountUid || '');
       setError((current) => current.includes('/api/bookings/owner/') && current.endsWith('/history') ? '' : current);
     } catch (requestError) {
       setError(requestError.message);
@@ -3887,7 +4457,7 @@ function App() {
       return;
     }
     const pageAllowed = page === 'home' ||
-      (Boolean(user) && (page === 'orders' || page === 'profile' || page === 'messages' || page === 'notifications')) ||
+      (Boolean(user) && (page === 'orders' || page === 'profile' || page === 'settings' || page === 'messages' || page === 'notifications')) ||
       (page === 'salon' && user?.role === 'owner') ||
       (page === 'admin' && user?.role === 'admin');
     if (!pageAllowed) setPage('home');
@@ -4045,6 +4615,7 @@ function App() {
       setSelectedServices([]);
       setUpiPayment({ booking: result.booking, payment: result.payment });
       await loadBookings();
+      refreshNavigationBadges();
     } catch (requestError) {
       if (/at most 2 active bookings/i.test(requestError.message)) {
         activeBookingsPromptDismissedRef.current = false;
@@ -4082,7 +4653,13 @@ function App() {
     setUpiPayment((current) => current && current.booking.id === bookingId
       ? { ...current, booking: { ...current.booking, ...result.booking, upiReference } }
       : current);
+    setBookings((current) => current.map((booking) =>
+      String(booking._id || booking.id) === String(bookingId)
+        ? { ...booking, upiReference }
+        : booking
+    ));
     await loadBookings();
+    await refreshNavigationBadges();
     return result;
   };
 
@@ -4103,6 +4680,12 @@ function App() {
           walletCredits: (current.walletCredits || 0) + result.walletCreditReturned,
         }));
       }
+      setUpiPayment((current) => current?.booking?.id === bookingId ? null : current);
+      setBookings((current) => current.map((booking) =>
+        String(booking._id || booking.id) === String(bookingId)
+          ? { ...booking, status: 'cancelled' }
+          : booking
+      ));
       notify(result.message);
       await loadBookings();
       await loadSalons();
@@ -4379,6 +4962,16 @@ function App() {
     }
     setAuthOpen(true);
   };
+  const openAdminBooking = (bookingId) => {
+    setAdminBookingFocus((current) => ({ bookingId, requestId: current.requestId + 1 }));
+    setAdminDashboardTab('management');
+    setPage('admin');
+  };
+  const consumeAdminBookingFocus = useCallback((requestId) => {
+    setAdminBookingFocus((current) => (
+      current.requestId === requestId ? { ...current, bookingId: '' } : current
+    ));
+  }, []);
   const salonList = useLoadMore(salons, JSON.stringify([search, openOnly, maxWait, maxPrice, maxDistance]));
   const ownerSalonList = useLoadMore(ownerSalons, user?.id || '');
   const queueList = useLoadMore(queue, ownerSalonId);
@@ -4416,7 +5009,7 @@ function App() {
           {user?.isActive === false ? <>
             <a className={page === 'home' ? 'active' : ''} href="#home" onClick={openHome}><svg className="nav-item-icon nav-icon-home" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z" /><path d="M8 9h8M8 13h5" /></svg><span>Access</span></a>
             <a className={page === 'messages' ? 'active' : ''} href="#messages" onClick={(event) => { event.preventDefault(); openProtectedPage('messages'); }}><MessagesNavIcon active={page === 'messages'} className="nav-item-icon nav-icon-messages" /><span>Messages</span>{unreadMessages > 0 && <span className="nav-unread-badge">{unreadMessages > 99 ? '99+' : unreadMessages}</span>}</a>
-            <button className={`nav-bell-button ${page === 'notifications' ? 'active' : ''}`} type="button" aria-label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`} title="Notifications" onClick={() => openProtectedPage('notifications')}>
+            <button className={`nav-bell-button ${page === 'notifications' ? 'active' : ''} ${upiReturnAttention ? 'attention' : ''}`} type="button" aria-label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`} title="Notifications" onClick={() => openProtectedPage('notifications')}>
               <svg className="nav-bell-emoji" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg>
               {unreadNotifications > 0 && <span className="nav-unread-badge">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}
             </button>
@@ -4444,7 +5037,7 @@ function App() {
           </button>
           {user?.role === 'admin' && <a className={page === 'admin' ? 'active' : ''} aria-current={page === 'admin' ? 'page' : undefined} href="#dashboard" onClick={() => setPage('admin')}><svg className="nav-item-icon nav-icon-admin" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h8v8H3zM13 3h8v5h-8zM13 10h8v11h-8zM3 13h8v8H3z" /></svg><span>Admin</span></a>}
           {user?.role === 'owner' && <a className={page === 'salon' ? 'active' : ''} aria-current={page === 'salon' ? 'page' : undefined} href="#owner" onClick={() => setPage('salon')}><svg className="nav-item-icon nav-icon-salon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10h18v10H3zM2 10l2-6h16l2 6M8 20v-6h8v6M7 8v2M12 8v2M17 8v2" /></svg><span>My salon</span></a>}
-          <button className={`nav-bell-button ${page === 'notifications' ? 'active' : ''}`} type="button" aria-label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`} title="Notifications" onClick={() => openProtectedPage('notifications')}>
+          <button className={`nav-bell-button ${page === 'notifications' ? 'active' : ''} ${upiReturnAttention ? 'attention' : ''}`} type="button" aria-label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`} title={upiReturnAttention ? 'Tap to submit your UPI reference' : 'Notifications'} onClick={() => openProtectedPage('notifications')}>
             <svg className="nav-bell-emoji" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg>
             {unreadNotifications > 0 && <span className="nav-unread-badge">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}
           </button>
@@ -4465,7 +5058,15 @@ function App() {
       </button>}
 
       <main id="home">
-        {page === 'messages' && user ? (
+        {page === 'settings' && user ? (
+          <SettingsPage
+            settings={appSettings}
+            storageError={appSettingsState.error}
+            onChange={changeAppSetting}
+            onReset={resetAppSettings}
+            onBack={() => setPage('profile')}
+          />
+        ) : page === 'messages' && user ? (
           <MessagesPage
             key={user.id}
             user={user}
@@ -4477,7 +5078,14 @@ function App() {
             onAdminBlock={setAccountBlocked}
           />
         ) : page === 'notifications' && user ? (
-          <NotificationsPage onUnreadChange={setUnreadNotifications} />
+          <NotificationsPage
+            onUnreadChange={setUnreadNotifications}
+            isAdmin={user.role === 'admin'}
+            isCustomer={['user', 'customer'].includes(user.role)}
+            onOpenBooking={user.role === 'admin' ? openAdminBooking : undefined}
+            onSubmitUpiReference={submitUpiReference}
+            onCancelBooking={cancelBooking}
+          />
         ) : user?.isActive === false ? (
           <RestrictedAccountPage
             onOpenAdminChat={() => startAdminConversation().catch((requestError) => setError(requestError.message))}
@@ -4497,6 +5105,7 @@ function App() {
               onSalonChanged={loadSalons}
               onBack={openHome}
               onSignOut={signOut}
+              onOpenSettings={() => setPage('settings')}
             />
           ) : (
             <ProfilePage
@@ -4506,6 +5115,7 @@ function App() {
               onBack={openHome}
               onSignOut={signOut}
               onAnnouncementChanged={refreshAnnouncement}
+              onOpenSettings={() => setPage('settings')}
             />
           )
         ) : (
@@ -4515,13 +5125,13 @@ function App() {
             <span className="eyebrow">Your time, beautifully booked</span>
             <h1>Good hair days.<br /><span>Without the wait.</span></h1>
             <p>Find a nearby barber, see the live wait estimate, and save your place before you arrive.</p>
-            <div className="hero-trust"><span>✦ Real-time queue estimates</span><span>✦ Book in a few taps</span></div>
+            <div className="hero-trust"><span>Real-time queue estimates</span><span>Book in a few taps</span></div>
           </div>
           <div className="hero-art" aria-label="Salon booking illustration">
             <div className="art-glow" />
             <div className="art-circle"><span className="art-scissors">✂</span></div>
             <div className="floating-card floating-top"><span className="live-dot" /> LIVE QUEUE <strong>{salons.reduce((sum, salon) => sum + salon.queueCount, 0)} waiting</strong></div>
-            <div className="floating-card floating-bottom"><span className="sparkle">✦</span><div><small>QUICKEST NEAR YOU</small><strong>{fastest?.name || 'Find your favourite'}</strong><small>{fastest ? `${formatWaitDuration(fastest.waitMinutes)} estimated wait` : 'Turn on location to get started'}</small></div></div>
+            <div className="floating-card floating-bottom"><div><small>QUICKEST NEAR YOU</small><strong>{fastest?.name || 'Find your favourite'}</strong><small>{fastest ? `${formatWaitDuration(fastest.waitMinutes)} estimated wait` : 'Turn on location to get started'}</small></div></div>
             <div className="art-caption">Look sharp.<br />Feel like you.</div>
           </div>
         </section> */}
@@ -4567,7 +5177,7 @@ function App() {
           {error && <div className="alert" role="alert"><span>{error}</span><button className="icon-button close-control" onClick={() => setError('')} aria-label="Dismiss error">×</button></div>}
           <div className={`discover-grid ${bookingPanelOpen ? 'booking-open' : ''}`}>
             <div className="salon-list">
-              {!salons.length && !error && <div className="empty-state"><span>✦</span><h3>No salons match just yet</h3><p>Try a wider search or remove one of your filters.</p></div>}
+              {!salons.length && !error && <div className="empty-state"><h3>No salons match just yet</h3><p>Try a wider search or remove one of your filters.</p></div>}
               {salonList.visibleItems.map((salon) => {
                 const index = salons.findIndex((item) => item.id === salon.id);
                 const salonImages = [salon.image, ...(salon.images || [])].filter(Boolean);
@@ -4737,7 +5347,7 @@ function App() {
                 {blockedCustomers.length > 0 && <section className="blocked-customers">
                   <h4>Blocked customers ({blockedCustomers.length})</h4>
                   {blockedCustomerList.visibleItems.map((customer) => <div className="blocked-customer-row" key={customer.id}>
-                    <span><strong>{customer.name}</strong><small>{customer.uid || customer.email || customer.contactPhone || 'Customer'}</small></span>
+                    <span><strong>{customer.name}</strong><small>{customer.email || customer.contactPhone || 'Customer'}</small></span>
                     <button className="button button-soft button-small" onClick={() => setCustomerBlocked(ownerSalonId, customer.id, false)}>Unblock</button>
                   </div>)}
                   <LoadMoreButton shown={blockedCustomerList.visibleItems.length} total={blockedCustomers.length} onClick={blockedCustomerList.loadMore} label="customers" />
@@ -4773,10 +5383,10 @@ function App() {
               </div>
             </div>
             <section className="panel-box owner-booking-history">
-              <div className="panel-title-row"><div><h3>Booking history</h3>{ownerAccountUid && <span className="fine-print">Your UID: {ownerAccountUid}</span>}</div></div>
+              <div className="panel-title-row"><div><h3>Booking history</h3></div></div>
               {!ownerBookingHistory.length && <p className="muted">No booking history for this salon yet.</p>}
               {ownerHistoryList.visibleItems.map((booking) => <article className="owner-booking-history-row" key={booking._id}>
-                <div><strong>{booking.userId?.name || 'Customer'} · {booking.services.map((service) => service.name).join(', ')}</strong><small>{booking.userId?.uid ? `Customer UID: ${booking.userId.uid} · ` : ''}{booking.appointmentDate ? `Appointment: ${formatAppointmentDate(booking.appointmentDate)} · ` : ''}Booked: {new Date(booking.createdAt).toLocaleString()}</small><ServiceTimeSummary booking={booking} />{booking.status === 'rejected' && booking.rejectionReason && <small>Rejection reason: {booking.rejectionReason}</small>}{booking.rejectionFeedback && <small>Customer feedback: {booking.rejectionFeedback}</small>}{booking.status === 'rejected' && !booking.rejectionEmailSentAt && booking.userId?.email && <button className="button button-soft button-small" onClick={() => retryRejectionEmail(booking._id)}>Retry rejection email</button>}{booking.userId?._id && <button className="button button-soft button-small owner-history-block-button" onClick={() => setCustomerBlocked(ownerSalonId, booking.userId._id, !booking.customerBlocked)}>{booking.customerBlocked ? 'Unblock customer' : 'Block customer'}</button>}</div>
+                <div><strong>{booking.userId?.name || 'Customer'} · {booking.services.map((service) => service.name).join(', ')}</strong><small>{booking.appointmentDate ? `Appointment: ${formatAppointmentDate(booking.appointmentDate)} · ` : ''}Booked: {new Date(booking.createdAt).toLocaleString()}</small><ServiceTimeSummary booking={booking} />{booking.status === 'rejected' && booking.rejectionReason && <small>Rejection reason: {booking.rejectionReason}</small>}{booking.rejectionFeedback && <small>Customer feedback: {booking.rejectionFeedback}</small>}{booking.status === 'rejected' && !booking.rejectionEmailSentAt && booking.userId?.email && <button className="button button-soft button-small" onClick={() => retryRejectionEmail(booking._id)}>Retry rejection email</button>}{booking.userId?._id && <button className="button button-soft button-small owner-history-block-button" onClick={() => setCustomerBlocked(ownerSalonId, booking.userId._id, !booking.customerBlocked)}>{booking.customerBlocked ? 'Unblock customer' : 'Block customer'}</button>}</div>
                 <span className={`status-pill status-${booking.status}`}>{bookingStatusLabel(booking.status)}</span>
               </article>)}
               <LoadMoreButton shown={ownerHistoryList.visibleItems.length} total={ownerBookingHistory.length} onClick={ownerHistoryList.loadMore} label="bookings" />
@@ -4806,6 +5416,8 @@ function App() {
               key={adminDashboardTab}
               customers={adminCustomers}
               salons={adminSalons}
+              bookingFocus={adminBookingFocus}
+              onBookingFocusConsumed={consumeAdminBookingFocus}
               onConfirm={requestConfirmation}
               onChanged={() => {
                 loadSalons();
@@ -4846,7 +5458,7 @@ function App() {
           <button type="button" className={page === 'messages' ? 'active' : ''} onClick={() => openProtectedPage('messages')}>
             <MessagesNavIcon active={page === 'messages'} className="mobile-messages-icon" /><span>Messages</span>{unreadMessages > 0 && <b>{unreadMessages > 99 ? '99+' : unreadMessages}</b>}
           </button>
-          <button type="button" className={page === 'notifications' ? 'active' : ''} onClick={() => openProtectedPage('notifications')}>
+          <button type="button" className={`${page === 'notifications' ? 'active' : ''} ${upiReturnAttention ? 'attention' : ''}`} onClick={() => openProtectedPage('notifications')}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg><span>Alerts</span>{unreadNotifications > 0 && <b>{unreadNotifications > 99 ? '99+' : unreadNotifications}</b>}
           </button>
           <button type="button" onClick={signOut}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5v16h5M14 8l4 4-4 4M8 12h10" /></svg><span>Sign out</span></button>
