@@ -27,6 +27,7 @@ test('global account block sends a notification but a salon-only block does not'
     salonFindOne: Salon.findOne,
     salonUpdateOne: Salon.updateOne,
     notificationCreate: Notification.create,
+    notificationFind: Notification.find,
   };
   const userId = new mongoose.Types.ObjectId();
   const adminId = new mongoose.Types.ObjectId();
@@ -46,6 +47,12 @@ test('global account block sends a notification but a salon-only block does not'
     createdNotifications.push(notification);
     return notification;
   };
+  Notification.find = () => ({
+    sort() { return this; },
+    limit() { return this; },
+    select() { return this; },
+    lean: async () => [],
+  });
 
   try {
     const response = createResponse();
@@ -91,5 +98,6 @@ test('global account block sends a notification but a salon-only block does not'
     Salon.findOne = originals.salonFindOne;
     Salon.updateOne = originals.salonUpdateOne;
     Notification.create = originals.notificationCreate;
+    Notification.find = originals.notificationFind;
   }
 });

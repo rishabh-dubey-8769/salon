@@ -18,6 +18,7 @@ const {
   updateManagedBookingStatus,
   confirmManagedBookingPayment,
   rejectManagedBookingPayment,
+  cancelManagedBookingPayment,
 } = require('../controllers/adminController');
 const { protect, requireRole } = require('../middleware/authMiddleware');
 const {
@@ -49,6 +50,7 @@ router.get('/management/bookings', getManagedBookings);
 router.patch('/management/bookings/:id/status', updateManagedBookingStatus);
 router.patch('/management/bookings/:id/payment-confirmation', confirmManagedBookingPayment);
 router.patch('/management/bookings/:id/payment-rejection', rejectManagedBookingPayment);
+router.patch('/management/bookings/:id/payment-cancellation', cancelManagedBookingPayment);
 router.get('/announcements', listAdminAnnouncements);
 router.post('/announcements', createAnnouncement);
 router.patch('/announcements/:id', updateAnnouncement);

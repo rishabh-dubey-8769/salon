@@ -24,10 +24,9 @@ const sendQueueTurnNotifications = async () => {
         continue;
       }
 
-      const services = booking.services.map((service) => service.name).join(', ');
       const message = remainingMinutes > 0
-        ? `Your turn at ${salon.name} for ${services} is coming up in about ${remainingMinutes} minute${remainingMinutes === 1 ? '' : 's'}.`
-        : `Your turn at ${salon.name} for ${services} is coming up now.`;
+        ? `Your turn is coming up in about ${remainingMinutes} minute${remainingMinutes === 1 ? '' : 's'}.`
+        : 'Your turn is coming up now.';
       const created = await createBookingNotification({
         booking,
         salon,

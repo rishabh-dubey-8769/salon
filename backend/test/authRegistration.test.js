@@ -26,18 +26,20 @@ const invoke = async (body) => {
   return response;
 };
 
-test('authenticated account responses include the immutable UID', () => {
-  const user = new User({
-    name: 'Test User',
-    role: 'user',
-    uid: 'C123456789012345678901234',
-  });
-  const response = createResponse();
+test('authenticated account responses expose only the signed-in account UID', () => {
+  for (const [role, uid] of [
+    ['user', 'C123456789012345678901234'],
+    ['owner', 'S123456789012345678901234'],
+    ['admin', 'A123456789012345678901234'],
+  ]) {
+    const user = new User({ name: 'Test User', role, uid });
+    const response = createResponse();
 
-  me({ user }, response);
+    me({ user }, response);
 
-  assert.equal(response.body.user.uid, 'C123456789012345678901234');
-  assert.equal(Object.hasOwn(response.body.user, 'passwordHash'), false);
+    assert.equal(response.body.user.uid, uid);
+    assert.equal(Object.hasOwn(response.body.user, 'passwordHash'), false);
+  }
 });
 
 test('registration requires a valid mobile contact number for customers and salon owners', async () => {
@@ -92,6 +94,7 @@ test('registration stores a normalized mobile number without verifying it by OTP
       assert.equal(Object.hasOwn(response.body.user, 'passwordHash'), false);
     }
 
+    assert.deepEqual(createdAccounts.map(({ role }) => role), ['user', 'owner']);
     assert.deepEqual(createdAccounts.map(({ contactPhone }) => contactPhone), [
       '+14155550123',
       '+14155550123',

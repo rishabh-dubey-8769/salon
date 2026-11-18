@@ -24,7 +24,7 @@ const renderEmailLayout = ({ preheader, content, footer }) => `<!doctype html>
           <tr><td style="padding:34px 32px 30px;background-color:#ffffff;">${content}</td></tr>
           <tr><td style="padding:18px 30px;background-color:#faf8fc;border-top:1px solid #eee9f3;color:#786e84;font-size:12px;line-height:1.6;">${footer}</td></tr>
         </table>
-        <p style="margin:16px 0 0;color:#8f879c;font-size:11px;letter-spacing:.3px;">SalonFlow <span style="color:#d39a45;">✦</span> A little more time for the things you love.</p>
+        <p style="margin:16px 0 0;color:#8f879c;font-size:11px;letter-spacing:.3px;">SalonFlow | A little more time for the things you love.</p>
       </td></tr>
     </table>
   </body>

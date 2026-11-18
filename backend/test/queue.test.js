@@ -17,6 +17,7 @@ const { containsSearchText } = require('../utils/searchText');
 const { generateAccountUid } = require('../utils/accountUid');
 const User = require('../models/user');
 const Booking = require('../models/booking');
+const Notification = require('../models/notification');
 const Salon = require('../models/salon');
 const { createUpiPaymentDetails, getUpiAdvanceAmount } = require('../utils/upiPayment');
 const {
@@ -93,6 +94,44 @@ test('booking history applies customer ownership and selected status filters', a
   } finally {
     Booking.find = originalFind;
     Booking.countDocuments = originalCountDocuments;
+  }
+});
+
+test('salon-owner booking history does not request or return account UIDs', async () => {
+  const originalBookingFind = Booking.find;
+  const originalCountDocuments = Booking.countDocuments;
+  const originalSalonFind = Salon.find;
+  const population = [];
+  const historyQuery = {
+    populate(path, fields) { population.push([path, fields]); return this; },
+    sort() { return this; },
+    skip() { return this; },
+    limit() { return this; },
+    lean: async () => [],
+  };
+  Booking.find = () => historyQuery;
+  Booking.countDocuments = async () => 0;
+  Salon.find = () => ({
+    select() { return this; },
+    lean: async () => [{ _id: 'salon-id' }],
+  });
+  const response = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; },
+  };
+  try {
+    await getBookingHistory({
+      user: { _id: 'owner-id', role: 'owner', uid: 'S123' },
+      query: {},
+    }, response, (error) => { throw error; });
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(population, [['salonId', 'name city address ownerId'], ['userId', 'name email']]);
+    assert.deepEqual(response.body.bookings, []);
+  } finally {
+    Booking.find = originalBookingFind;
+    Booking.countDocuments = originalCountDocuments;
+    Salon.find = originalSalonFind;
   }
 });
 
@@ -211,8 +250,10 @@ test('cancelling a paid advance does not restore credits', async () => {
     findOneAndUpdate: Booking.findOneAndUpdate,
     find: Booking.find,
     userUpdateOne: User.updateOne,
+    notificationUpdateOne: Notification.updateOne,
   };
   let slotUpdate;
+  let notificationUpdate;
   const booking = {
     _id: 'booking-1',
     userId: 'customer-1',
@@ -230,6 +271,10 @@ test('cancelling a paid advance does not restore credits', async () => {
     lean: async () => [],
   });
   User.updateOne = async (_query, update) => { slotUpdate = update; };
+  Notification.updateOne = async (filter, update) => {
+    notificationUpdate = { filter, update };
+    return { modifiedCount: 1 };
+  };
 
   try {
     const response = {
@@ -245,11 +290,14 @@ test('cancelling a paid advance does not restore credits', async () => {
     assert.equal(response.body.walletCreditAdded, 0);
     assert.equal(response.body.walletCreditReturned, 0);
     assert.match(response.body.message, /advance payment is non-refundable/);
+    assert.equal(notificationUpdate.filter.type, 'upi_reference_required');
+    assert.equal(notificationUpdate.update.$set.type, 'booking_cancelled');
   } finally {
     Booking.findOne = originals.findOne;
     Booking.findOneAndUpdate = originals.findOneAndUpdate;
     Booking.find = originals.find;
     User.updateOne = originals.userUpdateOne;
+    Notification.updateOne = originals.notificationUpdateOne;
   }
 });
 

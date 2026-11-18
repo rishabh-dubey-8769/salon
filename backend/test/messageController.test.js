@@ -51,6 +51,7 @@ test('conversation reads return reply snapshots for quote navigation', async () 
     findOne: Conversation.findOne,
     updateOne: Conversation.updateOne,
     userFindById: User.findById,
+    salonFind: Salon.find,
   };
   const viewerId = new mongoose.Types.ObjectId();
   const counterpartId = new mongoose.Types.ObjectId();
@@ -91,6 +92,7 @@ test('conversation reads return reply snapshots for quote navigation', async () 
   };
   Conversation.updateOne = async () => ({ acknowledged: true });
   User.findById = () => ({ select: async () => ({ role: 'owner' }) });
+  Salon.find = () => ({ select() { return this; }, lean: async () => [] });
 
   try {
     const response = createResponse();
@@ -109,6 +111,7 @@ test('conversation reads return reply snapshots for quote navigation', async () 
     Conversation.findOne = originals.findOne;
     Conversation.updateOne = originals.updateOne;
     User.findById = originals.userFindById;
+    Salon.find = originals.salonFind;
   }
 });
 
@@ -123,8 +126,9 @@ test('conversation details expose contact fields only to roles authorized to see
   const counterpartId = new mongoose.Types.ObjectId();
   const conversationId = new mongoose.Types.ObjectId();
   const messageId = new mongoose.Types.ObjectId();
+  const salonId = new mongoose.Types.ObjectId();
 
-  const readAs = async (viewerRole, counterpartRole, blockingSalons = []) => {
+  const readAs = async (viewerRole, counterpartRole, blockingSalons = [], counterpartActive = true) => {
     const conversation = {
       _id: conversationId,
       participantIds: [viewerId, counterpartId],
@@ -142,7 +146,7 @@ test('conversation details expose contact fields only to roles authorized to see
           uid: 'C123',
           phone: '+14155550123',
           contactPhone: '+14155550124',
-          isActive: false,
+          isActive: counterpartActive,
         },
       ],
       messages: [{
@@ -184,14 +188,43 @@ test('conversation details expose contact fields only to roles authorized to see
     assert.equal(ownerView.phone, undefined);
     assert.equal(ownerView.ownerBlockedSalonIds.length, 1);
 
-    const customerView = await readAs('user', 'owner');
+    const customerView = await readAs('user', 'owner', [{
+      _id: salonId,
+      ownerId: counterpartId,
+      name: 'Amit Saloon',
+      phone: '+919876543210',
+      isApproved: true,
+      isActive: true,
+    }]);
     assert.equal(customerView.email, 'person@example.com');
     assert.equal(customerView.contactPhone, '+14155550124');
+    assert.deepEqual(customerView.salonNames, ['Amit Saloon']);
+    assert.deepEqual(customerView.salonContacts, [{
+      salonName: 'Amit Saloon',
+      phone: '+919876543210',
+    }]);
+    assert.deepEqual(customerView.salonProfiles, [{
+      id: salonId.toString(),
+      name: 'Amit Saloon',
+    }]);
 
-    const adminView = await readAs('admin', 'owner');
+    const adminView = await readAs('admin', 'owner', [{
+      _id: salonId,
+      ownerId: counterpartId,
+      name: 'Amit Saloon',
+      phone: '+919876543210',
+      isApproved: true,
+      isActive: true,
+    }], false);
     assert.equal(adminView.uid, 'C123');
     assert.equal(adminView.contactPhone, '+14155550124');
     assert.equal(adminView.isActive, false);
+    assert.deepEqual(adminView.salonNames, ['Amit Saloon']);
+    assert.deepEqual(adminView.salonContacts, [{
+      salonName: 'Amit Saloon',
+      phone: '+919876543210',
+    }]);
+    assert.equal(adminView.salonProfiles, undefined);
   } finally {
     Conversation.findOne = originals.findOne;
     Conversation.updateOne = originals.updateOne;
@@ -249,6 +282,63 @@ test('message inbox returns conversations in ten-item pages', async () => {
   } finally {
     Conversation.find = originalFind;
     Conversation.countDocuments = originalCountDocuments;
+  }
+});
+
+test('message inbox normalizes populated owner IDs before salon lookup', async () => {
+  const originals = {
+    conversationFind: Conversation.find,
+    conversationCountDocuments: Conversation.countDocuments,
+    salonFind: Salon.find,
+  };
+  const viewerId = new mongoose.Types.ObjectId();
+  const ownerId = new mongoose.Types.ObjectId();
+  const salonId = new mongoose.Types.ObjectId();
+  let salonQuery;
+  Conversation.countDocuments = async () => 1;
+  Conversation.find = () => ({
+    populate() { return this; },
+    sort() { return this; },
+    skip() { return this; },
+    limit() { return this; },
+    lean: async () => [{
+      _id: new mongoose.Types.ObjectId(),
+      participantIds: [
+        { _id: viewerId, role: 'user' },
+        { _id: { _id: ownerId }, role: 'owner', name: 'Salon Owner', email: 'owner@example.test' },
+      ],
+      messages: [],
+    }],
+  });
+  Salon.find = (query) => {
+    salonQuery = query;
+    return {
+      select() { return this; },
+      lean: async () => [{
+        _id: salonId,
+        ownerId,
+        name: 'Amit Saloon',
+        isApproved: true,
+        isActive: true,
+      }],
+    };
+  };
+  const response = createResponse();
+  try {
+    await getInbox({
+      user: { _id: viewerId, role: 'user', isActive: true },
+      query: {},
+    }, response, (error) => { throw error; });
+
+    assert.deepEqual(salonQuery.ownerId.$in, [ownerId.toString()]);
+    assert.deepEqual(response.body.conversations[0].participant.salonProfiles, [{
+      id: salonId.toString(),
+      name: 'Amit Saloon',
+    }]);
+  } finally {
+    Conversation.find = originals.conversationFind;
+    Conversation.countDocuments = originals.conversationCountDocuments;
+    Salon.find = originals.salonFind;
   }
 });
 

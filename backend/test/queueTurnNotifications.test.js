@@ -10,6 +10,7 @@ test('queue turn notifications are sent once at fifteen minutes or less, not abo
   const originalSalonFind = Salon.find;
   const originalBookingFind = Booking.find;
   const originalNotificationUpdate = Notification.updateOne;
+  const originalNotificationFind = Notification.find;
   const salonId = new mongoose.Types.ObjectId();
   const inServiceId = new mongoose.Types.ObjectId();
   const waitingBookingId = new mongoose.Types.ObjectId();
@@ -63,6 +64,12 @@ test('queue turn notifications are sent once at fifteen minutes or less, not abo
     }
     return { upsertedCount };
   };
+  Notification.find = () => ({
+    sort() { return this; },
+    limit() { return this; },
+    select() { return this; },
+    lean: async () => [],
+  });
 
   try {
     assert.equal(await sendQueueTurnNotifications(), 1);
@@ -95,5 +102,6 @@ test('queue turn notifications are sent once at fifteen minutes or less, not abo
     Salon.find = originalSalonFind;
     Booking.find = originalBookingFind;
     Notification.updateOne = originalNotificationUpdate;
+    Notification.find = originalNotificationFind;
   }
 });
