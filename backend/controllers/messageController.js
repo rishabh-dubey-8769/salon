@@ -6,6 +6,8 @@ const User = require('../models/user');
 
 const participantFields = 'name email role uid contactPhone phone profileImage isActive';
 const validMessage = (value) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 2000;
+const validClientMessageId = (value) => value === undefined || value === null || value === '' ||
+  (typeof value === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value));
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const getParticipantKey = (firstId, secondId) => [firstId.toString(), secondId.toString()].sort().join(':');
@@ -26,6 +28,16 @@ const presentReplyTo = (replyTo) => replyTo?.messageId
     createdAt: replyTo.createdAt,
   }
   : null;
+const presentSentMessage = (message, senderId, recipientId) => ({
+  id: message._id.toString(),
+  senderId: senderId.toString(),
+  recipientId: recipientId.toString(),
+  text: message.text,
+  ...(message.clientMessageId ? { clientMessageId: message.clientMessageId } : {}),
+  replyTo: presentReplyTo(message.replyTo),
+  createdAt: message.createdAt,
+  readAt: message.readAt || null,
+});
 
 const getOrCreateConversation = async (firstId, secondId) => {
   const participantIds = [firstId, secondId].sort((left, right) => left.toString().localeCompare(right.toString()));
@@ -42,7 +54,13 @@ const getOrCreateConversation = async (firstId, secondId) => {
   }
 };
 
-const appendMessage = async (conversation, senderId, recipientId, text, replyToMessage = null) => {
+const appendMessage = async (conversation, senderId, recipientId, text, replyToMessage = null, clientMessageId = '') => {
+  if (clientMessageId) {
+    const existingMessage = conversation.messages.find((item) =>
+      item.clientMessageId === clientMessageId && item.senderId.equals(senderId)
+    );
+    if (existingMessage) return existingMessage;
+  }
   const message = {
     senderId,
     recipientId,
@@ -50,6 +68,7 @@ const appendMessage = async (conversation, senderId, recipientId, text, replyToM
     createdAt: new Date(),
     readAt: null,
   };
+  if (clientMessageId) message.clientMessageId = clientMessageId;
   if (replyToMessage) {
     message.replyTo = {
       messageId: replyToMessage._id,
@@ -58,8 +77,10 @@ const appendMessage = async (conversation, senderId, recipientId, text, replyToM
       createdAt: replyToMessage.createdAt,
     };
   }
+  const filter = { _id: conversation._id, participantIds: { $all: [senderId, recipientId] } };
+  if (clientMessageId) filter['messages.clientMessageId'] = { $ne: clientMessageId };
   const updated = await Conversation.findOneAndUpdate(
-    { _id: conversation._id, participantIds: { $all: [senderId, recipientId] } },
+    filter,
     {
       $push: { messages: { $each: [message], $slice: -10 } },
       $set: {
@@ -70,6 +91,13 @@ const appendMessage = async (conversation, senderId, recipientId, text, replyToM
     },
     { new: true, runValidators: true }
   );
+  if (!updated && clientMessageId) {
+    const currentConversation = await Conversation.findOne({ _id: conversation._id });
+    const existingMessage = currentConversation?.messages.find((item) =>
+      item.clientMessageId === clientMessageId && item.senderId.equals(senderId)
+    );
+    if (existingMessage) return existingMessage;
+  }
   if (!updated) throw new Error('The conversation could not be updated. Please try again.');
   return updated.messages[updated.messages.length - 1];
 };
@@ -195,6 +223,7 @@ const presentConversation = (conversation, userId, viewerRole) => {
   }
   const messages = conversation.messages.map((message) => ({
     id: message._id.toString(),
+    ...(message.clientMessageId ? { clientMessageId: message.clientMessageId } : {}),
     senderId: message.senderId.toString(),
     recipientId: message.recipientId.toString(),
     text: message.text,
@@ -218,6 +247,9 @@ const sendTo = async (req, res, next, recipient) => {
     if (!validMessage(req.body.message)) {
       return res.status(400).json({ success: false, message: 'Write a message of 1 to 2000 characters.' });
     }
+    if (!validClientMessageId(req.body.clientMessageId)) {
+      return res.status(400).json({ success: false, message: 'Invalid message sync identifier.' });
+    }
     if (!recipient || (!recipient.isActive && req.user.role !== 'admin')) {
       return res.status(404).json({ success: false, message: 'The other account is unavailable.' });
     }
@@ -229,20 +261,19 @@ const sendTo = async (req, res, next, recipient) => {
     }
 
     const conversation = await getOrCreateConversation(req.user._id, recipient._id);
-    const message = await appendMessage(conversation, req.user._id, recipient._id, req.body.message);
+    const message = await appendMessage(
+      conversation,
+      req.user._id,
+      recipient._id,
+      req.body.message,
+      null,
+      req.body.clientMessageId || ''
+    );
     return res.status(201).json({
       success: true,
       message: 'Message sent.',
       conversationId: conversation._id.toString(),
-      sentMessage: {
-        id: message._id.toString(),
-        senderId: req.user._id.toString(),
-        recipientId: recipient._id.toString(),
-        text: message.text,
-        replyTo: presentReplyTo(message.replyTo),
-        createdAt: message.createdAt,
-        readAt: null,
-      },
+      sentMessage: presentSentMessage(message, req.user._id, recipient._id),
     });
   } catch (error) {
     return next(error);
@@ -530,11 +561,27 @@ const sendConversationMessage = async (req, res, next) => {
     if (!validMessage(req.body.message)) {
       return res.status(400).json({ success: false, message: 'Write a message of 1 to 2000 characters.' });
     }
+    if (!validClientMessageId(req.body.clientMessageId)) {
+      return res.status(400).json({ success: false, message: 'Invalid message sync identifier.' });
+    }
     const conversation = await Conversation.findOne({
       _id: req.params.id,
       participantIds: req.user._id,
     });
     if (!conversation) return res.status(404).json({ success: false, message: 'Conversation not found.' });
+    const existingMessage = req.body.clientMessageId
+      ? conversation.messages.find((item) =>
+        item.clientMessageId === req.body.clientMessageId && item.senderId.equals(req.user._id)
+      )
+      : null;
+    if (existingMessage) {
+      const recipientId = conversation.participantIds.find((id) => !id.equals(req.user._id));
+      return res.status(201).json({
+        success: true,
+        message: 'Message sent.',
+        sentMessage: presentSentMessage(existingMessage, req.user._id, recipientId),
+      });
+    }
     const hasReplyReference = req.body.replyToMessageId !== undefined &&
       req.body.replyToMessageId !== null &&
       req.body.replyToMessageId !== '';
@@ -567,19 +614,18 @@ const sendConversationMessage = async (req, res, next) => {
     if (!allowedRoles.includes(recipient.role)) {
       return res.status(403).json({ success: false, message: 'You cannot message this account.' });
     }
-    const message = await appendMessage(conversation, req.user._id, recipient._id, req.body.message, replyToMessage);
+    const message = await appendMessage(
+      conversation,
+      req.user._id,
+      recipient._id,
+      req.body.message,
+      replyToMessage,
+      req.body.clientMessageId || ''
+    );
     return res.status(201).json({
       success: true,
       message: 'Message sent.',
-      sentMessage: {
-        id: message._id.toString(),
-        senderId: req.user._id.toString(),
-        recipientId: recipient._id.toString(),
-        text: message.text,
-        replyTo: presentReplyTo(message.replyTo),
-        createdAt: message.createdAt,
-        readAt: null,
-      },
+      sentMessage: presentSentMessage(message, req.user._id, recipient._id),
     });
   } catch (error) {
     return next(error);
