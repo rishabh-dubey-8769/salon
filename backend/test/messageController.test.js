@@ -480,6 +480,58 @@ test('sending a chat message keeps only the latest ten messages', async () => {
   }
 });
 
+test('retrying a queued message returns the existing message instead of appending a duplicate', async () => {
+  const originals = {
+    findOne: Conversation.findOne,
+    findOneAndUpdate: Conversation.findOneAndUpdate,
+    userFindById: User.findById,
+  };
+  const senderId = new mongoose.Types.ObjectId();
+  const recipientId = new mongoose.Types.ObjectId();
+  const conversationId = new mongoose.Types.ObjectId();
+  const messageId = new mongoose.Types.ObjectId();
+  const createdAt = new Date();
+  let updateCount = 0;
+  Conversation.findOne = async () => ({
+    _id: conversationId,
+    participantIds: [senderId, recipientId],
+    messages: [{
+      _id: messageId,
+      senderId,
+      recipientId,
+      clientMessageId: 'offline-retry-1',
+      text: 'Saved message',
+      createdAt,
+      readAt: null,
+    }],
+  });
+  Conversation.findOneAndUpdate = async () => {
+    updateCount += 1;
+    return null;
+  };
+  User.findById = () => ({
+    select: async () => ({ _id: recipientId, isActive: true, role: 'owner' }),
+  });
+
+  try {
+    const response = createResponse();
+    await sendConversationMessage({
+      params: { id: conversationId.toString() },
+      user: { _id: senderId, role: 'user', isActive: true },
+      body: { message: 'Saved message', clientMessageId: 'offline-retry-1' },
+    }, response, (error) => { throw error; });
+
+    assert.equal(response.statusCode, 201);
+    assert.equal(response.body.sentMessage.id, messageId.toString());
+    assert.equal(response.body.sentMessage.clientMessageId, 'offline-retry-1');
+    assert.equal(updateCount, 0);
+  } finally {
+    Conversation.findOne = originals.findOne;
+    Conversation.findOneAndUpdate = originals.findOneAndUpdate;
+    User.findById = originals.userFindById;
+  }
+});
+
 test('reply messages store a snapshot and reference only a message in the same conversation', async () => {
   const originals = {
     findOne: Conversation.findOne,
