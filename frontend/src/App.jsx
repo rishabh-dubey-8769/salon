@@ -1385,6 +1385,7 @@ function UpiPaymentDialog({ booking, payment, onClose, onSubmitReference }) {
 
   const submit = async (event) => {
     event.preventDefault();
+    if (!isOnline) return;
     setSaving(true);
     setError('');
     try {
@@ -3834,7 +3835,7 @@ function MessagesPage({
   );
 }
 
-function NotificationUpiReferenceForm({ bookingId, onSubmit, onCancel }) {
+function NotificationUpiReferenceForm({ bookingId, onSubmit, onCancel, isOnline = true }) {
   const [reference, setReference] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -3854,6 +3855,7 @@ function NotificationUpiReferenceForm({ bookingId, onSubmit, onCancel }) {
   };
 
   const cancel = async () => {
+    if (!isOnline) return;
     setCancelling(true);
     setError('');
     try {
@@ -3873,14 +3875,24 @@ function NotificationUpiReferenceForm({ bookingId, onSubmit, onCancel }) {
       <p className="fine-print">Sending the reference does not confirm payment; the administrator must verify it. Only cancel if you have not paid. Any UPI advance already paid is not automatically refundable.</p>
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="notification-upi-reference-actions">
-        <button className="button button-primary button-small" type="submit" disabled={saving || cancelling || reference.length < 10}>{saving ? 'Sending…' : 'Send reference'}</button>
-        <button className="button button-soft button-small notification-cancel-booking" type="button" onClick={cancel} disabled={saving || cancelling}>{cancelling ? 'Cancelling…' : 'Cancel booking'}</button>
+        <button className="button button-primary button-small" type="submit" disabled={!isOnline || saving || cancelling || reference.length < 10}>{saving ? 'Sending…' : 'Send reference'}</button>
+        <button className="button button-soft button-small notification-cancel-booking" type="button" onClick={cancel} disabled={!isOnline || saving || cancelling}>{cancelling ? 'Cancelling…' : 'Cancel booking'}</button>
       </div>
     </form>
   );
 }
 
-function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking, onSubmitUpiReference, onCancelBooking }) {
+function NotificationsPage({
+  userId,
+  usingOfflineSession = false,
+  onUnreadChange,
+  isAdmin,
+  isCustomer,
+  onOpenBooking,
+  onSubmitUpiReference,
+  onCancelBooking,
+}) {
+  const isOnline = useOnlineStatus() && !usingOfflineSession;
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -3892,29 +3904,79 @@ function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking,
   const [focusNotificationId, setFocusNotificationId] = useState('');
   const [highlightedNotificationId, setHighlightedNotificationId] = useState('');
   const [pendingStarIds, setPendingStarIds] = useState(() => new Set());
+  const notificationRequestRef = useRef(0);
 
   const loadNotifications = useCallback(async (requestedPage = page) => {
+    const requestId = ++notificationRequestRef.current;
+    const cacheKey = `notifications:${userId}:${view}:${isAdmin ? requestedPage : 1}`;
+    let hasCachedNotifications = false;
+    try {
+      const cached = await getOfflineRecord(cacheKey);
+      if (requestId !== notificationRequestRef.current) return;
+      if (cached && Array.isArray(cached.notifications)) {
+        hasCachedNotifications = true;
+        setNotifications(cached.notifications);
+        setUnreadCount(cached.unreadCount || 0);
+        setPagination(cached.pagination || null);
+        onUnreadChange(cached.unreadCount || 0);
+        setError('');
+        setLoading(false);
+      }
+    } catch (storageError) {
+      console.error('Could not read cached notifications.', storageError);
+      if (!isOnline) setError('Saved notifications could not be opened offline.');
+    }
+
+    if (!isOnline) {
+      if (!hasCachedNotifications) setError('No saved notifications are available offline. Connect to load them.');
+      if (requestId === notificationRequestRef.current) setLoading(false);
+      return;
+    }
+
     try {
       const query = isAdmin
         ? `?page=${requestedPage}&limit=20${view === 'starred' ? '&view=starred' : ''}`
         : '';
       const result = await api(`/api/notifications${query}`);
+      if (requestId !== notificationRequestRef.current) return;
       setNotifications(result.notifications || []);
       setUnreadCount(result.unreadCount || 0);
       setPagination(result.pagination || null);
       if (result.pagination?.page && result.pagination.page !== page) setPage(result.pagination.page);
       onUnreadChange(result.unreadCount || 0);
+      try {
+        await putOfflineRecord(cacheKey, userId, {
+          notifications: result.notifications || [],
+          unreadCount: result.unreadCount || 0,
+          pagination: result.pagination || null,
+          cachedAt: Date.now(),
+        });
+      } catch (storageError) {
+        console.error('Could not save notifications for offline viewing.', storageError);
+        setError('Notifications loaded, but could not be saved for offline viewing.');
+      }
     } catch (requestError) {
-      setError(requestError.message);
+      if (requestId === notificationRequestRef.current) {
+        if (isTransientNetworkError(requestError) && hasCachedNotifications) {
+          setError('Could not refresh notifications. Showing saved copies.');
+        } else {
+          setError(requestError.message);
+        }
+      }
     } finally {
-      setLoading(false);
+      if (requestId === notificationRequestRef.current) setLoading(false);
     }
-  }, [isAdmin, onUnreadChange, page, view]);
+  }, [isAdmin, isOnline, onUnreadChange, page, userId, view]);
 
   useEffect(() => {
     loadNotifications(page);
-    const timer = window.setInterval(loadNotifications, 20_000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => {
+      if (window.navigator.onLine) loadNotifications();
+    }, 20_000);
+    return () => {
+      window.clearInterval(timer);
+      notificationRequestRef.current += 1;
+    };
   }, [loadNotifications, page]);
 
   useEffect(() => {
@@ -3940,6 +4002,7 @@ function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking,
   }, []);
 
   const markRead = async (notificationId) => {
+    if (!isOnline) return;
     try {
       await api(`/api/notifications/${notificationId}/read`, { method: 'PATCH' });
       await loadNotifications();
@@ -3949,6 +4012,7 @@ function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking,
   };
 
   const markAllRead = async () => {
+    if (!isOnline) return;
     try {
       await api('/api/notifications/read-all', { method: 'PATCH' });
       await loadNotifications();
@@ -3958,7 +4022,7 @@ function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking,
   };
 
   const toggleStar = async (notification) => {
-    if (pendingStarIds.has(notification.id)) return;
+    if (!isOnline || pendingStarIds.has(notification.id)) return;
     setPendingStarIds((current) => new Set(current).add(notification.id));
     try {
       await api(`/api/notifications/${notification.id}/star`, {
@@ -3978,6 +4042,7 @@ function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking,
   };
 
   const openGeneralNotification = async (notification) => {
+    if (!isOnline) return;
     try {
       const result = await api(`/api/notifications/${notification.id}/position?limit=20`);
       setLoading(true);
@@ -4000,7 +4065,7 @@ function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking,
   };
 
   const openBookingNotification = (notification) => {
-    if (!notification.bookingId || !onOpenBooking) return;
+    if (!isOnline || !notification.bookingId || !onOpenBooking) return;
     if (!notification.readAt) markRead(notification.id);
     onOpenBooking(notification.bookingId);
   };
@@ -4018,14 +4083,15 @@ function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking,
 
   return (
     <section className="notifications-page">
-      <div className="messages-page-heading"><div><span className="eyebrow">Account updates</span><h1>Notifications</h1></div>{unreadCount > 0 && <button className="button button-soft button-small" type="button" onClick={markAllRead}>Mark all read</button>}</div>
+      <div className="messages-page-heading"><div><span className="eyebrow">Account updates</span><h1>Notifications</h1></div>{unreadCount > 0 && <button className="button button-soft button-small" type="button" onClick={markAllRead} disabled={!isOnline}>Mark all read</button>}</div>
       {isAdmin && <div className="notification-tabs" role="tablist" aria-label="Notification lists">
         <button type="button" role="tab" aria-selected={view === 'all'} className={view === 'all' ? 'active' : ''} onClick={() => changeView('all')}>All notifications</button>
         <button type="button" role="tab" aria-selected={view === 'starred'} className={view === 'starred' ? 'active' : ''} onClick={() => changeView('starred')}><span aria-hidden="true">★</span> Starred</button>
       </div>}
+      {!isOnline && <p className="muted" role="status">Offline — showing previously saved notifications. New updates load when you reconnect; notification actions need internet.</p>}
       {error && <div className="alert" role="alert">{error}</div>}
       {loading && <LoadingState className="notifications-loading">Loading notifications…</LoadingState>}
-      {!loading && !notifications.length && <div className="panel-box profile-empty"><h3>{view === 'starred' ? 'No starred notifications' : 'You’re all caught up'}</h3><p className="muted">{view === 'starred' ? 'Star an admin notification to keep it easy to find.' : 'Important booking updates will appear here.'}</p></div>}
+      {!loading && !notifications.length && !error && <div className="panel-box profile-empty"><h3>{view === 'starred' ? 'No starred notifications' : 'You’re all caught up'}</h3><p className="muted">{view === 'starred' ? 'Star an admin notification to keep it easy to find.' : 'Important booking updates will appear here.'}</p></div>}
       <div className="notifications-list">{notifications.map((notification) => {
         const details = notification.details || {};
         const createdAt = new Date(notification.createdAt).getTime();
@@ -4046,7 +4112,7 @@ function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking,
               {isAdmin && <button
                 className={`notification-star-button ${notification.starredAt ? 'is-starred' : ''}`}
                 type="button"
-                disabled={pendingStarIds.has(notification.id)}
+                disabled={!isOnline || pendingStarIds.has(notification.id)}
                 aria-label={notification.starredAt ? 'Remove notification from starred' : 'Star notification'}
                 aria-pressed={Boolean(notification.starredAt)}
                 title={notification.starredAt ? 'Unstar notification' : 'Star notification'}
@@ -4069,12 +4135,12 @@ function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking,
             <div className="notification-card-footer">
               <time>{new Date(notification.createdAt).toLocaleString()}</time>
               {details.mapUrl && <a className="button button-soft button-small" href={details.mapUrl} target="_blank" rel="noopener noreferrer">Locate on map</a>}
-              {isAdmin && ['booking_created', 'upi_reference_submitted'].includes(notification.type) && notification.bookingId && <button className="button button-soft button-small notification-booking-link" type="button" onClick={() => openBookingNotification(notification)} aria-label="Open booking in admin management">Open booking <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg></button>}
-              {isAdmin && view === 'starred' && notification.starredAt && <button className="button button-soft button-small notification-reference-link" type="button" onClick={() => openGeneralNotification(notification)} aria-label="Go to this notification in all notifications" title="Find in all notifications"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg></button>}
+              {isAdmin && ['booking_created', 'upi_reference_submitted'].includes(notification.type) && notification.bookingId && <button className="button button-soft button-small notification-booking-link" type="button" onClick={() => openBookingNotification(notification)} disabled={!isOnline} aria-label="Open booking in admin management">Open booking <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg></button>}
+              {isAdmin && view === 'starred' && notification.starredAt && <button className="button button-soft button-small notification-reference-link" type="button" onClick={() => openGeneralNotification(notification)} disabled={!isOnline} aria-label="Go to this notification in all notifications" title="Find in all notifications"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg></button>}
             </div>
-            {isCustomer && notification.type === 'upi_reference_required' && notification.bookingId && <NotificationUpiReferenceForm bookingId={notification.bookingId} onSubmit={submitBookingReference} onCancel={cancelBookingFromNotification} />}
+            {isCustomer && notification.type === 'upi_reference_required' && notification.bookingId && <NotificationUpiReferenceForm bookingId={notification.bookingId} onSubmit={submitBookingReference} onCancel={cancelBookingFromNotification} isOnline={isOnline} />}
           </div>
-          {!notification.readAt && <button className="text-button" type="button" onClick={() => markRead(notification.id)}>Mark read</button>}
+          {!notification.readAt && <button className="text-button" type="button" onClick={() => markRead(notification.id)} disabled={!isOnline}>Mark read</button>}
         </article>;
       })}</div>
       {isAdmin && pagination?.pages > 1 && <div className="notification-pagination">
@@ -5847,6 +5913,8 @@ function App() {
           />
         ) : page === 'notifications' && user ? (
           <NotificationsPage
+            userId={user.id}
+            usingOfflineSession={usingOfflineSession}
             onUnreadChange={setUnreadNotifications}
             isAdmin={user.role === 'admin'}
             isCustomer={['user', 'customer'].includes(user.role)}
