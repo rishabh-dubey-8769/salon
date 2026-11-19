@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { formatSalonDistance, readStoredLocationFix, shouldAcceptLocationFix, storeLocationFix } from './location.js';
+import {
+  clearOfflineUserData,
+  getOfflineRecord,
+  getQueuedMessages,
+  putOfflineRecord,
+  queueMessage,
+  removeQueuedMessage,
+} from './offlineStorage.js';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? 'https://salon-g34s.onrender.com' : '');
 const money = (value) => `₹${Number(value || 0).toLocaleString('en-IN')}`;
@@ -132,6 +140,31 @@ const DEFAULT_APP_SETTINGS = {
   highContrast: false,
 };
 const APP_ACCENTS = ['rose', 'violet', 'ocean'];
+const offlineSessionKey = 'active-session';
+const offlineUserSnapshot = (user) => {
+  const id = String(user?.id || user?._id || '');
+  if (!id || !['admin', 'owner', 'user', 'customer'].includes(user.role)) return null;
+  return {
+    id,
+    name: user.name || '',
+    role: user.role,
+    isActive: user.isActive !== false,
+    profileImage: user.profileImage || '',
+  };
+};
+const persistOfflineSession = async (user) => {
+  const snapshot = offlineUserSnapshot(user);
+  if (!snapshot || !snapshot.isActive) return;
+  const previous = await getOfflineRecord(offlineSessionKey);
+  if (previous?.userId && previous.userId !== snapshot.id) {
+    await clearOfflineUserData(previous.userId);
+  }
+  await putOfflineRecord(offlineSessionKey, snapshot.id, { userId: snapshot.id, user: snapshot });
+};
+const clearOfflineSession = async () => {
+  const cached = await getOfflineRecord(offlineSessionKey);
+  if (cached?.userId) await clearOfflineUserData(cached.userId);
+};
 const loadAppSettings = () => {
   try {
     const stored = window.localStorage.getItem(APP_SETTINGS_KEY);
@@ -158,6 +191,26 @@ const loadAppSettings = () => {
     };
   }
 };
+
+class ApiNetworkError extends Error {
+  constructor() {
+    super('Could not reach the server. Check your connection and try again.');
+    this.name = 'ApiNetworkError';
+  }
+}
+
+class ApiResponseError extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.name = 'ApiResponseError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const isTransientNetworkError = (error) =>
+  error instanceof ApiNetworkError ||
+  (error instanceof ApiResponseError && error.status >= 500);
 const SALON_SERVICES = [
   { name: 'Haircut', category: 'Haircut' },
   { name: 'Beard trim', category: 'Beard & Shave' },
@@ -318,13 +371,14 @@ async function fetchApiResponse(url, options = {}) {
   const isReadRequest = (options.method || 'GET').toUpperCase() === 'GET';
   const retryableStatuses = [502, 503, 504];
   const attempts = isReadRequest ? 2 : 1;
+  if (!window.navigator.onLine) throw new ApiNetworkError();
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     let response;
     try {
       response = await fetch(url, options);
-    } catch (requestError) {
+    } catch {
       if (!isReadRequest || attempt === attempts - 1) {
-        throw new Error('Could not reach the server. Check your connection and try again.');
+        throw new ApiNetworkError();
       }
       await new Promise((resolve) => window.setTimeout(resolve, 800));
       continue;
@@ -335,7 +389,7 @@ async function fetchApiResponse(url, options = {}) {
     }
     return response;
   }
-  throw new Error('Could not reach the server. Check your connection and try again.');
+  throw new ApiNetworkError();
 }
 
 async function api(path, options = {}) {
@@ -354,7 +408,14 @@ async function api(path, options = {}) {
     if (payload?.code === 'ACCOUNT_RESTRICTED') {
       window.dispatchEvent(new Event('salonflow:account-restricted'));
     }
-    throw new Error(payload?.message || `Request failed (${response.status}).`);
+    if (response.status === 401 && !path.startsWith('/api/auth/')) {
+      window.dispatchEvent(new Event('salonflow:auth-expired'));
+    }
+    throw new ApiResponseError(
+      payload?.message || `Request failed (${response.status}).`,
+      response.status,
+      payload?.code
+    );
   }
   const responseReceivedAt = Date.now();
   const serverTime = Date.parse(payload?.serverTime);
@@ -363,6 +424,66 @@ async function api(path, options = {}) {
   }
   return payload;
 }
+
+function useOnlineStatus() {
+  const [isOnline, setIsOnline] = useState(() => window.navigator.onLine);
+  useEffect(() => {
+    const updateStatus = () => setIsOnline(window.navigator.onLine);
+    window.addEventListener('online', updateStatus);
+    window.addEventListener('offline', updateStatus);
+    return () => {
+      window.removeEventListener('online', updateStatus);
+      window.removeEventListener('offline', updateStatus);
+    };
+  }, []);
+  return isOnline;
+}
+
+const updateOfflineMessage = async (userId, queuedMessage, sentMessage, syncError = '') => {
+  const conversationKey = `messages:conversation:${userId}:${queuedMessage.conversationId}`;
+  const savedConversation = await getOfflineRecord(conversationKey);
+  const conversation = savedConversation || queuedMessage.conversationSnapshot;
+  if (conversation && Array.isArray(conversation.messages)) {
+    let replaced = false;
+    const messages = conversation.messages.map((message) => {
+      if (message.clientMessageId !== queuedMessage.clientMessageId) return message;
+      replaced = true;
+      return syncError
+        ? { ...message, pending: false, syncError }
+        : { ...sentMessage, pending: false };
+    });
+    if (!syncError && !replaced && sentMessage) messages.push({ ...sentMessage, pending: false });
+    if (syncError && !replaced && queuedMessage.message) {
+      messages.push({ ...queuedMessage.message, pending: false, syncError });
+    }
+    await putOfflineRecord(conversationKey, userId, {
+      ...conversation,
+      messages: messages.slice(-10),
+      lastMessage: syncError ? queuedMessage.text : sentMessage?.text || conversation.lastMessage,
+      lastMessageAt: syncError ? queuedMessage.message?.createdAt || conversation.lastMessageAt : sentMessage?.createdAt || conversation.lastMessageAt,
+      lastMessageSenderId: syncError ? queuedMessage.message?.senderId || conversation.lastMessageSenderId : sentMessage?.senderId || conversation.lastMessageSenderId,
+      cachedAt: Date.now(),
+    });
+  }
+
+  const inboxKey = `messages:inbox:${userId}`;
+  const savedInbox = await getOfflineRecord(inboxKey);
+  if (savedInbox && Array.isArray(savedInbox.conversations)) {
+    const conversations = savedInbox.conversations.map((item) => item.id === queuedMessage.conversationId
+      ? {
+        ...item,
+        ...(!syncError && sentMessage ? {
+          lastMessage: sentMessage.text,
+          lastMessageAt: sentMessage.createdAt,
+          lastMessageSenderId: sentMessage.senderId,
+        } : {}),
+      }
+      : item).sort((first, second) =>
+      new Date(second.lastMessageAt || 0).getTime() - new Date(first.lastMessageAt || 0).getTime()
+    );
+    await putOfflineRecord(inboxKey, userId, { ...savedInbox, conversations, cachedAt: Date.now() });
+  }
+};
 
 function CoordinateFields({ latitude, longitude, pinCode = '', onChange, onError, required = true, currentLocationLabel = '◎ Use my current location', className = '' }) {
   const [locating, setLocating] = useState(false);
@@ -1354,7 +1475,8 @@ function ConfirmedUpiReferenceForm({ booking, onSubmitted }) {
   );
 }
 
-function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onCancelBooking }) {
+function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onCancelBooking, usingOfflineSession = false }) {
+  const isOnline = useOnlineStatus() && !usingOfflineSession;
   const [bookings, setBookings] = useState([]);
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
@@ -1369,6 +1491,43 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
   const [cancelActionError, setCancelActionError] = useState('');
   const [cancellingBookingId, setCancellingBookingId] = useState('');
   const requestIdRef = useRef(0);
+
+  const getHistoryCacheKey = useCallback((requestedPage) => {
+    const params = new URLSearchParams({
+      page: String(requestedPage),
+      limit: String(LIST_PAGE_SIZE),
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    });
+    if (fromDate) params.set('fromDate', fromDate);
+    if (toDate) params.set('toDate', toDate);
+    if (fromTime) params.set('fromTime', fromTime);
+    if (toTime) params.set('toTime', toTime);
+    if (salon.trim()) params.set('salon', salon.trim());
+    if (status) params.set('status', status);
+    return `history:${user.id}:${user.role}:${params.toString()}`;
+  }, [fromDate, fromTime, salon, status, toDate, toTime, user.id, user.role]);
+
+  const updateCachedBooking = async (bookingId, updates) => {
+    try {
+      for (let cachedPage = 1; cachedPage <= pages; cachedPage += 1) {
+        const cacheKey = getHistoryCacheKey(cachedPage);
+        const cached = await getOfflineRecord(cacheKey);
+        if (!cached || !Array.isArray(cached.bookings)) continue;
+        if (!cached.bookings.some((booking) => String(booking._id || booking.id) === String(bookingId))) continue;
+        await putOfflineRecord(cacheKey, user.id, {
+          ...cached,
+          bookings: cached.bookings.map((booking) =>
+            String(booking._id || booking.id) === String(bookingId)
+              ? { ...booking, ...updates }
+              : booking
+          ),
+        });
+      }
+    } catch (storageError) {
+      console.error('Could not update saved booking history.', storageError);
+      setError('The booking was updated, but its saved offline history could not be refreshed.');
+    }
+  };
 
   useEffect(() => {
     const requestId = ++requestIdRef.current;
@@ -1389,6 +1548,31 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
       if (toTime) params.set('toTime', toTime);
       if (salon.trim()) params.set('salon', salon.trim());
       if (status) params.set('status', status);
+      const cacheKey = getHistoryCacheKey(page);
+      let hasCachedBookings = false;
+      try {
+        const cached = await getOfflineRecord(cacheKey);
+        if (requestId !== requestIdRef.current) return;
+        if (cached && Array.isArray(cached.bookings)) {
+          hasCachedBookings = true;
+          setBookings((current) => page === 1
+            ? cached.bookings
+            : [...current, ...cached.bookings.filter((booking) => !current.some((item) => (item._id || item.id) === (booking._id || booking.id)))]);
+          setPages(cached.pages || 1);
+          setError('');
+          setLoading(false);
+        }
+      } catch (storageError) {
+        console.error('Could not read cached booking history.', storageError);
+        if (!isOnline) setError('Saved booking history could not be opened offline.');
+      }
+
+      if (!isOnline) {
+        if (!hasCachedBookings) setError('No saved booking history is available offline. Connect to load it.');
+        if (requestId === requestIdRef.current) setLoading(false);
+        return;
+      }
+
       try {
         const result = await api(`/api/bookings/history?${params.toString()}`);
         if (requestId !== requestIdRef.current) return;
@@ -1398,10 +1582,23 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
           ? result.bookings
           : [...current, ...result.bookings.filter((booking) => !current.some((item) => (item._id || item.id) === (booking._id || booking.id)))]);
         setPages(result.pages || 1);
+        try {
+          await putOfflineRecord(cacheKey, user.id, {
+            bookings: result.bookings,
+            pages: result.pages || 1,
+            cachedAt: Date.now(),
+          });
+        } catch (storageError) {
+          console.error('Could not save booking history for offline viewing.', storageError);
+          setError('History loaded, but could not be saved for offline viewing.');
+        }
       } catch (requestError) {
         if (requestId === requestIdRef.current) {
-          if (page === 1) setBookings([]);
-          setError(requestError.message);
+          if (isTransientNetworkError(requestError)) {
+            if (!hasCachedBookings) setError('No saved booking history is available offline. Connect to load it.');
+          } else {
+            setError(requestError.message);
+          }
         }
       } finally {
         if (requestId === requestIdRef.current) setLoading(false);
@@ -1411,7 +1608,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
       window.clearTimeout(timer);
       requestIdRef.current += 1;
     };
-  }, [fromDate, toDate, fromTime, toTime, salon, status, page, onClockSync]);
+  }, [fromDate, toDate, fromTime, toTime, salon, status, page, onClockSync, isOnline, user.id, user.role, getHistoryCacheKey]);
 
   const clearFilters = () => {
     setFromDate('');
@@ -1432,6 +1629,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
         ? { ...booking, upiReference: updatedBooking.upiReference }
         : booking
     ));
+    updateCachedBooking(updatedBooking._id || updatedBooking.id, { upiReference: updatedBooking.upiReference });
   };
   const cancelHistoryBooking = async (booking) => {
     const bookingId = booking._id || booking.id;
@@ -1442,6 +1640,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
         setBookings((current) => current.map((item) =>
           (item._id || item.id) === bookingId ? { ...item, status: 'cancelled' } : item
         ));
+        await updateCachedBooking(bookingId, { status: 'cancelled' });
       } else {
         setCancelActionError('This booking could not be cancelled. Please try again or contact support.');
       }
@@ -1479,6 +1678,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
         <button className="button button-soft button-small" onClick={clearFilters} disabled={!salon && !fromDate && !toDate && !fromTime && !toTime && !status}>Clear filters</button>
       </div>
 
+      {!isOnline && <p className="muted" role="status">Offline — showing previously saved booking history. Changes will refresh when you reconnect.</p>}
       {error && <div className="alert" role="alert">{error}</div>}
       {cancelActionError && <div className="alert" role="alert">{cancelActionError}</div>}
       {loading && <LoadingState className="orders-history-loading">Loading booking history…</LoadingState>}
@@ -2830,6 +3030,7 @@ const mergeConversations = (current, incoming) => {
 
 function MessagesPage({
   user,
+  usingOfflineSession = false,
   initialConversationId,
   onConversationChange,
   onOpenAdminChat,
@@ -2837,6 +3038,7 @@ function MessagesPage({
   onOwnerBlock,
   onAdminBlock,
 }) {
+  const isOnline = useOnlineStatus() && !usingOfflineSession;
   const [conversations, setConversations] = useState([]);
   const [conversationId, setConversationId] = useState(initialConversationId || '');
   const [activeConversation, setActiveConversation] = useState(null);
@@ -2859,6 +3061,7 @@ function MessagesPage({
   const loadedConversationPageRef = useRef(1);
   const loadingMoreChatsRef = useRef(false);
   const conversationInfoTimerRef = useRef(null);
+  const conversationsRef = useRef([]);
   const chatHistoryRef = useRef(null);
   const messageElementsRef = useRef(new Map());
   const swipeStartRef = useRef(null);
@@ -2866,38 +3069,88 @@ function MessagesPage({
 
   const loadInbox = useCallback(async (quiet = false) => {
     const requestId = quiet ? inboxRequestRef.current : ++inboxRequestRef.current;
+    const cacheKey = `messages:inbox:${user.id}`;
+    let hasCachedInbox = false;
     if (!quiet) setInboxLoading(true);
+    if (!quiet) {
+      try {
+        const cached = await getOfflineRecord(cacheKey);
+        if (requestId !== inboxRequestRef.current) return;
+        if (cached && Array.isArray(cached.conversations)) {
+          hasCachedInbox = true;
+          conversationsRef.current = cached.conversations;
+          setConversations(cached.conversations);
+          loadedConversationPageRef.current = cached.pagesLoaded || 1;
+          setHasMoreConversations(isOnline && loadedConversationPageRef.current < (cached.pages || 1));
+          setError('');
+          setInboxLoading(false);
+        }
+      } catch (storageError) {
+        console.error('Could not read cached conversations.', storageError);
+        if (!isOnline) setError('Saved conversations could not be opened offline.');
+      }
+    }
+
+    if (!isOnline) {
+      if (!quiet && !hasCachedInbox) setError('No saved conversations are available offline. Connect to load them.');
+      if (!quiet && requestId === inboxRequestRef.current) setInboxLoading(false);
+      return;
+    }
+
     try {
       const result = await api('/api/messages?page=1&limit=10');
       if (requestId === inboxRequestRef.current) {
         const pageConversations = result.conversations || [];
+        const mergedConversations = quiet
+          ? mergeConversations(conversationsRef.current, pageConversations)
+          : pageConversations;
         if (quiet) {
-          setConversations((current) => mergeConversations(current, pageConversations));
           setHasMoreConversations((result.pages || 1) > loadedConversationPageRef.current);
         } else {
           loadedConversationPageRef.current = 1;
-          setConversations(pageConversations);
           setHasMoreConversations((result.pages || 1) > 1);
         }
+        conversationsRef.current = mergedConversations;
+        setConversations(mergedConversations);
+        await putOfflineRecord(cacheKey, user.id, {
+          conversations: mergedConversations,
+          pages: result.pages || 1,
+          pagesLoaded: loadedConversationPageRef.current,
+          cachedAt: Date.now(),
+        });
       }
     } catch (requestError) {
-      if (requestId === inboxRequestRef.current) setError(requestError.message);
+      if (requestId === inboxRequestRef.current) {
+        if (isTransientNetworkError(requestError) && (hasCachedInbox || conversationsRef.current.length > 0)) {
+          setError('Could not refresh conversations. Showing saved copies.');
+        } else {
+          setError(requestError.message);
+        }
+      }
     } finally {
       if (requestId === inboxRequestRef.current && !quiet) setInboxLoading(false);
     }
-  }, []);
+  }, [isOnline, user.id]);
 
   const loadMoreConversations = async () => {
-    if (!hasMoreConversations || loadingMoreChatsRef.current) return;
+    if (!isOnline || !hasMoreConversations || loadingMoreChatsRef.current) return;
     loadingMoreChatsRef.current = true;
     setLoadingMoreChats(true);
     setError('');
     const nextPage = loadedConversationPageRef.current + 1;
     try {
       const result = await api(`/api/messages?page=${nextPage}&limit=10`);
-      setConversations((current) => mergeConversations(current, result.conversations || []));
+      const mergedConversations = mergeConversations(conversationsRef.current, result.conversations || []);
+      conversationsRef.current = mergedConversations;
+      setConversations(mergedConversations);
       loadedConversationPageRef.current = nextPage;
       setHasMoreConversations(nextPage < (result.pages || 1));
+      await putOfflineRecord(`messages:inbox:${user.id}`, user.id, {
+        conversations: mergedConversations,
+        pages: result.pages || 1,
+        pagesLoaded: nextPage,
+        cachedAt: Date.now(),
+      });
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -2918,6 +3171,12 @@ function MessagesPage({
   };
 
   const chooseReplyTarget = (message) => {
+    if (message.pending || message.syncError) {
+      setError(message.pending
+        ? 'Wait for this message to sync before replying to it.'
+        : 'This message was not sent, so it cannot be replied to.');
+      return;
+    }
     setReplyingTo(message);
     setError('');
   };
@@ -2991,11 +3250,80 @@ function MessagesPage({
       return;
     }
     if (!quiet) setLoadingConversation(true);
+    const cacheKey = `messages:conversation:${user.id}:${id}`;
+    let hasCachedConversation = false;
+    if (!quiet || !isOnline) {
+      try {
+        const cached = await getOfflineRecord(cacheKey);
+        if (requestId !== conversationRequestRef.current) return;
+        if (cached && Array.isArray(cached.messages)) {
+          hasCachedConversation = true;
+          let pendingMessages = [];
+          try {
+            const queuedMessages = await getQueuedMessages(user.id);
+            pendingMessages = queuedMessages
+              .filter((message) => message.conversationId === id && message.message)
+              .map((message) => message.message);
+          } catch (storageError) {
+            console.error('Could not read the pending message queue.', storageError);
+          }
+          const messages = [...cached.messages];
+          pendingMessages.forEach((message) => {
+            if (!messages.some((item) => item.clientMessageId === message.clientMessageId)) {
+              messages.push(message);
+            }
+          });
+          setActiveConversation({ ...cached, messages: messages.slice(-10) });
+          setError('');
+          if (!isOnline) setLoadingConversation(false);
+        }
+      } catch (storageError) {
+        console.error('Could not read cached conversation.', storageError);
+        if (!isOnline) setError('Saved conversation could not be opened offline.');
+      }
+    }
+
+    if (!isOnline) {
+      if (!hasCachedConversation) {
+        setError('No saved copy of this conversation is available offline.');
+      }
+      setLoadingConversation(false);
+      return;
+    }
+
     try {
       const result = await api(`/api/messages/${id}`);
       if (requestId !== conversationRequestRef.current) return;
-      setActiveConversation(result.conversation);
+      let mergedConversation = result.conversation;
+      try {
+        const cached = await getOfflineRecord(cacheKey);
+        const localMessages = Array.isArray(cached?.messages)
+          ? cached.messages.filter((message) => message.pending || message.syncError)
+          : [];
+        const serverMessageIds = new Set(result.conversation.messages.map((message) => message.clientMessageId).filter(Boolean));
+        const preservedMessages = localMessages.filter((message) =>
+          message.clientMessageId && !serverMessageIds.has(message.clientMessageId)
+        );
+        if (preservedMessages.length) {
+          mergedConversation = {
+            ...result.conversation,
+            messages: [...result.conversation.messages, ...preservedMessages].slice(-10),
+          };
+        }
+      } catch (storageError) {
+        console.error('Could not merge saved pending messages into the latest conversation.', storageError);
+      }
+      setActiveConversation(mergedConversation);
       setError('');
+      try {
+        await putOfflineRecord(cacheKey, user.id, {
+          ...mergedConversation,
+          cachedAt: Date.now(),
+        });
+      } catch (storageError) {
+        console.error('Could not save conversation for offline viewing.', storageError);
+        setError('Conversation loaded, but could not be saved for offline viewing.');
+      }
       await loadInbox(true);
     } catch (requestError) {
       if (requestId === conversationRequestRef.current) {
@@ -3007,19 +3335,25 @@ function MessagesPage({
           await loadInbox(true);
           return;
         }
-        setError(requestError.message);
-        if (!quiet) setActiveConversation(null);
+        if (isTransientNetworkError(requestError) && hasCachedConversation) {
+          setError('Could not refresh this conversation. Showing saved messages.');
+        } else {
+          setError(requestError.message);
+          if (!hasCachedConversation && !quiet) setActiveConversation(null);
+        }
       }
     } finally {
       if (requestId === conversationRequestRef.current) {
         setLoadingConversation(false);
       }
     }
-  }, [loadInbox, onConversationChange]);
+  }, [isOnline, loadInbox, onConversationChange, user.id]);
 
   useEffect(() => {
     loadInbox();
-    const timer = window.setInterval(() => loadInbox(true), 15_000);
+    const timer = window.setInterval(() => {
+      if (window.navigator.onLine) loadInbox(true);
+    }, 15_000);
     return () => {
       window.clearInterval(timer);
       inboxRequestRef.current += 1;
@@ -3037,6 +3371,7 @@ function MessagesPage({
 
   useEffect(() => {
     if (user.isActive !== false) return;
+    conversationsRef.current = [];
     setConversations([]);
     loadedConversationPageRef.current = 1;
     setHasMoreConversations(false);
@@ -3060,12 +3395,32 @@ function MessagesPage({
   }, [conversationId, loadConversation, onConversationChange]);
 
   useEffect(() => {
+    if (!conversationId || activeConversation?.id !== conversationId) return;
+    putOfflineRecord(
+      `messages:conversation:${user.id}:${conversationId}`,
+      user.id,
+      { ...activeConversation, cachedAt: Date.now() }
+    ).catch((storageError) => {
+      console.error('Could not save conversation for offline viewing.', storageError);
+    });
+  }, [activeConversation, conversationId, user.id]);
+
+  useEffect(() => {
+    const refreshAfterSync = () => {
+      loadInbox(true);
+      if (conversationId) loadConversation(conversationId, true);
+    };
+    window.addEventListener('salonflow:offline-sync-complete', refreshAfterSync);
+    return () => window.removeEventListener('salonflow:offline-sync-complete', refreshAfterSync);
+  }, [conversationId, loadConversation, loadInbox]);
+
+  useEffect(() => {
     if (!ownerBlockSalonId && ownerSalons[0]?.id) setOwnerBlockSalonId(ownerSalons[0].id);
   }, [ownerBlockSalonId, ownerSalons]);
 
   useEffect(() => {
     const trimmedSearch = search.trim();
-    if (trimmedSearch.length < 2) {
+    if (trimmedSearch.length < 2 || !isOnline) {
       setRecipients([]);
       setRecipientLoading(false);
       return undefined;
@@ -3086,22 +3441,105 @@ function MessagesPage({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [search, user.role]);
+  }, [isOnline, search, user.role]);
 
   const send = async (event) => {
     event.preventDefault();
     if (!draft.trim() || sending) return;
     setSending(true);
     setError('');
+    const text = draft.trim();
+    const clientMessageId = window.crypto?.randomUUID
+      ? window.crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const queueCurrentMessage = async () => {
+      if (!conversationId || activeConversation?.id !== conversationId) {
+        throw new Error('Connect to the internet to start a new conversation.');
+      }
+      const participant = activeConversation.participant || {};
+      const localMessage = {
+        id: clientMessageId,
+        clientMessageId,
+        senderId: user.id,
+        recipientId: String(participant._id || participant.id || ''),
+        text,
+        replyTo: replyingTo ? {
+          messageId: replyingTo.id,
+          senderId: replyingTo.senderId,
+          text: replyingTo.text,
+          createdAt: replyingTo.createdAt,
+        } : null,
+        createdAt: new Date().toISOString(),
+        readAt: null,
+        pending: true,
+      };
+      await queueMessage({
+        clientMessageId,
+        userId: user.id,
+        conversationId,
+        text,
+        replyToMessageId: replyingTo?.id || '',
+        message: localMessage,
+        conversationSnapshot: activeConversation,
+        createdAt: Date.now(),
+      });
+      setActiveConversation((current) => current && ({
+        ...current,
+        messages: [...current.messages, localMessage].slice(-10),
+        lastMessage: text,
+        lastMessageAt: localMessage.createdAt,
+        lastMessageSenderId: user.id,
+      }));
+      const updatedConversations = conversationsRef.current.map((conversation) =>
+        conversation.id === conversationId
+          ? {
+            ...conversation,
+            lastMessage: text,
+            lastMessageAt: localMessage.createdAt,
+            lastMessageSenderId: user.id,
+          }
+          : conversation
+      ).sort((first, second) =>
+        new Date(second.lastMessageAt || 0).getTime() - new Date(first.lastMessageAt || 0).getTime()
+      );
+      conversationsRef.current = updatedConversations;
+      setConversations(updatedConversations);
+      try {
+        await putOfflineRecord(`messages:inbox:${user.id}`, user.id, {
+          conversations: updatedConversations,
+          pages: Math.max(loadedConversationPageRef.current, 1),
+          pagesLoaded: loadedConversationPageRef.current,
+          cachedAt: Date.now(),
+        });
+      } catch (storageError) {
+        console.error('Could not update the saved conversation list.', storageError);
+      }
+      setDraft('');
+      setReplyingTo(null);
+      window.dispatchEvent(new Event('salonflow:offline-message-queued'));
+    };
+
     try {
+      if (!isOnline) {
+        await queueCurrentMessage();
+        return;
+      }
       const result = selectedRecipient
         ? await api('/api/messages/start', {
           method: 'POST',
-          body: JSON.stringify({ recipientId: selectedRecipient._id || selectedRecipient.id, message: draft }),
+          body: JSON.stringify({
+            recipientId: selectedRecipient._id || selectedRecipient.id,
+            message: text,
+            clientMessageId,
+          }),
         })
         : await api(`/api/messages/${conversationId}`, {
           method: 'POST',
-          body: JSON.stringify({ message: draft, replyToMessageId: replyingTo?.id }),
+          body: JSON.stringify({
+            message: text,
+            replyToMessageId: replyingTo?.id,
+            clientMessageId,
+          }),
         });
       setDraft('');
       setReplyingTo(null);
@@ -3120,7 +3558,15 @@ function MessagesPage({
       setSearch('');
       await loadInbox(true);
     } catch (requestError) {
-      setError(requestError.message);
+      if (isTransientNetworkError(requestError)) {
+        try {
+          await queueCurrentMessage();
+        } catch (queueError) {
+          setError(queueError.message);
+        }
+      } else {
+        setError(requestError.message);
+      }
     } finally {
       setSending(false);
     }
@@ -3197,6 +3643,7 @@ function MessagesPage({
         <div><span className="eyebrow">Private one-to-one chats</span><h1>Messages</h1></div>
         {user.role !== 'admin' && <button className="button button-soft button-small" type="button" onClick={beginAdminConversation}>Chat with admin</button>}
       </div>
+      {!isOnline && <p className="muted" role="status">Offline — showing saved chats. Messages sent here will sync when you reconnect; starting a new conversation requires internet.</p>}
       <div className="messages-layout">
         <aside className={`messages-inbox panel-box ${conversationId || selectedRecipient ? 'has-open-chat' : ''}`} aria-label="Your conversations">
           {user.isActive !== false && <div className="messages-recipient-search">
@@ -3249,7 +3696,7 @@ function MessagesPage({
               <span className="messages-conversation-meta"><time>{conversation.lastMessageAt ? new Date(conversation.lastMessageAt).toLocaleDateString() : ''}</time>{conversation.unreadCount > 0 && <b className="messages-unread-count">{conversation.unreadCount}</b>}</span>
             </button>)}
           </div>
-          {hasMoreConversations && <button type="button" className="messages-load-more" onClick={loadMoreConversations} disabled={loadingMoreChats}>
+          {hasMoreConversations && <button type="button" className="messages-load-more" onClick={loadMoreConversations} disabled={loadingMoreChats || !isOnline}>
             {loadingMoreChats ? <><span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />Loading chats…</> : 'Load 10 more chats'}
           </button>}
           {!hasMoreConversations && conversations.length > 0 && <small className="messages-end-of-inbox">You’re all caught up.</small>}
@@ -3356,11 +3803,13 @@ function MessagesPage({
                     <strong>{replyAuthor}</strong><span>{message.replyTo.text}</span>
                   </button>}
                   <p>{message.text}</p>
+                  {message.pending && <small className="muted" role="status">Saved on this device · waiting to send</small>}
+                  {message.syncError && <small className="form-error" role="status">Not sent: {message.syncError}</small>}
                   <div className="chat-message-footer">
                     <time>{new Date(message.createdAt).toLocaleString()}</time>
-                    <button className="chat-message-reply-button" type="button" onClick={() => chooseReplyTarget(message)} aria-label="Reply to this message" title="Reply to this message">
+                    {!message.pending && !message.syncError && <button className="chat-message-reply-button" type="button" onClick={() => chooseReplyTarget(message)} aria-label="Reply to this message" title="Reply to this message">
                       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 6 6v1" /></svg>
-                    </button>
+                    </button>}
                   </div>
                 </div>;
               })}
@@ -3910,6 +4359,7 @@ function InstallAppButton() {
       setMessage('SalonFlow is already installed. Open it from your home screen.');
       return;
     }
+
     if (!installPrompt) {
       setMessage('To install, open your browser menu and choose “Install app” or “Add to Home Screen”.');
       return;
@@ -3942,16 +4392,20 @@ function InstallAppButton() {
 }
 
 function App() {
+  const isOnline = useOnlineStatus();
   const [salons, setSalons] = useState([]);
   const [salonImageIndexes, setSalonImageIndexes] = useState({});
   const [mySalonRatings, setMySalonRatings] = useState({});
   const [ratingSavingFor, setRatingSavingFor] = useState('');
   const [salonsReady, setSalonsReady] = useState(false);
   const [sessionReady, setSessionReady] = useState(false);
+  const [usingOfflineSession, setUsingOfflineSession] = useState(false);
   const [bootLoaderVisible, setBootLoaderVisible] = useState(true);
   const [selectedSalon, setSelectedSalon] = useState(null);
   const [bookingPanelOpen, setBookingPanelOpen] = useState(false);
   const [user, setUser] = useState(null);
+  const currentUserIdRef = useRef('');
+  currentUserIdRef.current = user?.id || '';
   const [page, setPage] = useState(getPageFromLocation);
   const [appSettingsState, setAppSettingsState] = useState(loadAppSettings);
   const appSettings = appSettingsState.settings;
@@ -4126,7 +4580,7 @@ function App() {
   }, []);
 
   const refreshAnnouncement = useCallback(async () => {
-    if (user?.isActive === false) return;
+    if (user?.isActive === false || !isOnline || usingOfflineSession) return;
     try {
       const result = await api('/api/announcements/active');
       if (typeof result?.hasActiveAnnouncement !== 'boolean') {
@@ -4135,22 +4589,24 @@ function App() {
       setAnnouncementInfo(result);
       setAnnouncementLoadError('');
     } catch (requestError) {
+      if (isTransientNetworkError(requestError) && (!window.navigator.onLine || usingOfflineSession)) return;
       setAnnouncementInfo({ hasActiveAnnouncement: false, announcement: null });
       setAnnouncementLoadError(requestError.message);
     }
-  }, [user?.id, user?.isActive]);
+  }, [user?.id, user?.isActive, isOnline, usingOfflineSession]);
 
   const refreshNavigationBadges = useCallback(async () => {
-    if (!user) return;
+    if (!user || !isOnline || usingOfflineSession) return;
     try {
       const messageResult = await api('/api/messages/unread-count');
       setUnreadMessages(messageResult.unreadCount || 0);
       const notificationResult = await api('/api/notifications/unread-count');
       setUnreadNotifications(notificationResult.unreadCount || 0);
     } catch (requestError) {
+      if (isTransientNetworkError(requestError) && (!window.navigator.onLine || usingOfflineSession)) return;
       setError(requestError.message);
     }
-  }, [user?.id, user?.isActive]);
+  }, [user?.id, user?.isActive, isOnline, usingOfflineSession]);
 
   const pendingUpiBookingIds = bookings
     .filter((booking) =>
@@ -4238,6 +4694,25 @@ function App() {
   }, []);
 
   useEffect(() => {
+    const handleAuthExpired = () => {
+      const expiredUserId = currentUserIdRef.current;
+      setUser(null);
+      setUsingOfflineSession(false);
+      setBookings([]);
+      setActiveConversationId('');
+      setError('Your session expired. Sign in again to continue.');
+      if (expiredUserId) {
+        clearOfflineUserData(expiredUserId).catch((storageError) => {
+          console.error('Could not clear offline data after the session expired.', storageError);
+          setError('Your session expired, and saved account data could not be cleared from this device.');
+        });
+      }
+    };
+    window.addEventListener('salonflow:auth-expired', handleAuthExpired);
+    return () => window.removeEventListener('salonflow:auth-expired', handleAuthExpired);
+  }, []);
+
+  useEffect(() => {
     if (!sessionReady) return undefined;
     if (!user) {
       setUnreadMessages(0);
@@ -4292,6 +4767,11 @@ function App() {
 
   const handleSignedIn = (nextUser) => {
     setUser(nextUser);
+    setUsingOfflineSession(false);
+    persistOfflineSession(nextUser).catch((storageError) => {
+      console.error('Could not save the signed-in account for offline use.', storageError);
+      setError('You are signed in, but this browser could not save your account for offline use.');
+    });
     setPage('home');
     notify(`Welcome, ${nextUser.name}.`);
     if (pendingAdminChatRef.current) {
@@ -4336,10 +4816,39 @@ function App() {
       params.set('lat', String(location.lat));
       params.set('lng', String(location.lng));
     }
+    const cacheKey = `salons:${params.toString()}`;
+    let hasCachedSalons = false;
+    try {
+      const cached = await getOfflineRecord(cacheKey);
+      if (requestId !== salonRequestIdRef.current) return;
+      if (cached && Array.isArray(cached.salons)) {
+        hasCachedSalons = true;
+        setSalons(cached.salons);
+        if (!requestedSalonIdRef.current) {
+          setSelectedSalon((previous) => cached.salons.find((salon) => salon.id === previous?.id) || cached.salons[0] || null);
+        }
+      }
+    } catch (storageError) {
+      console.error('Could not read cached salon listings.', storageError);
+      if (!isOnline) setError('Saved salon listings could not be opened offline.');
+    }
+    if (!isOnline) {
+      if (!hasCachedSalons) setError('No saved salon listings are available offline. Connect to refresh nearby salons.');
+      setSalonsReady(true);
+      return;
+    }
     try {
       const result = await api(`/api/salons?${params.toString()}`);
       if (requestId !== salonRequestIdRef.current) return;
       setSalons(result.salons);
+      try {
+        await putOfflineRecord(cacheKey, 'public', {
+          salons: result.salons,
+          cachedAt: Date.now(),
+        });
+      } catch (storageError) {
+        console.error('Could not save salon listings for offline viewing.', storageError);
+      }
       if (Number.isFinite(result.serverClockOffsetMs)) setServerClockOffsetMs(result.serverClockOffsetMs);
       const requestedSalonId = requestedSalonIdRef.current;
       let linkedSalon = requestedSalonId && result.salons.find((salon) => salon.id === requestedSalonId);
@@ -4372,11 +4881,17 @@ function App() {
       }
       if (linkedSalon || !requestedSalonId) setError('');
     } catch (requestError) {
-      if (requestId === salonRequestIdRef.current) setError(requestError.message);
+      if (requestId === salonRequestIdRef.current) {
+        if (isTransientNetworkError(requestError) && hasCachedSalons) {
+          setError('Could not refresh nearby salons. Showing saved listings.');
+        } else {
+          setError(requestError.message);
+        }
+      }
     } finally {
       if (requestId === salonRequestIdRef.current) setSalonsReady(true);
     }
-  }, [search, openOnly, maxWait, maxPrice, maxDistance, location, user?.id, user?.isActive]);
+  }, [search, openOnly, maxWait, maxPrice, maxDistance, location, user?.id, user?.isActive, isOnline]);
 
   const submitSalonRating = async (salonId, rating) => {
     if (!user) {
@@ -4406,7 +4921,7 @@ function App() {
   };
 
   const loadBookings = useCallback(async () => {
-    if (!user || user.isActive === false) return;
+    if (!user || user.isActive === false || !isOnline || usingOfflineSession) return;
     try {
       const result = await api('/api/bookings/my-bookings');
       if (Number.isFinite(result.serverClockOffsetMs)) setServerClockOffsetMs(result.serverClockOffsetMs);
@@ -4441,10 +4956,10 @@ function App() {
     } catch (requestError) {
       setError(requestError.message);
     }
-  }, [user, notify]);
+  }, [user, notify, isOnline, usingOfflineSession]);
 
   const loadReport = useCallback(async () => {
-    if (!user || user.isActive === false || !['admin', 'owner'].includes(user.role)) return;
+    if (!user || user.isActive === false || !isOnline || usingOfflineSession || !['admin', 'owner'].includes(user.role)) return;
     const params = new URLSearchParams({ period });
     if (reportSalon) params.set('salonId', reportSalon);
     if (user.role === 'admin' && reportCustomer) params.set('customerId', reportCustomer);
@@ -4456,10 +4971,14 @@ function App() {
     } catch (requestError) {
       setError(requestError.message);
     }
-  }, [user, period, reportSalon, reportCustomer, serviceCategory]);
+  }, [user, period, reportSalon, reportCustomer, serviceCategory, isOnline, usingOfflineSession]);
 
   const loadOwnerSalons = useCallback(async () => {
     if (user?.role !== 'owner' || user.isActive === false) return;
+    if (!isOnline || usingOfflineSession) {
+      setOwnerSalonsLoaded(true);
+      return;
+    }
     try {
       const result = await api('/api/salons/mine');
       setOwnerSalons(result.salons);
@@ -4469,10 +4988,10 @@ function App() {
       setOwnerSalonsLoaded(true);
       setError(requestError.message);
     }
-  }, [user]);
+  }, [user, isOnline, usingOfflineSession]);
 
   const loadQueue = useCallback(async () => {
-    if (!ownerSalonId || user?.isActive === false) return;
+    if (!ownerSalonId || user?.isActive === false || !isOnline || usingOfflineSession) return;
     try {
       const result = await api(`/api/bookings/owner/${ownerSalonId}/queue`);
       setQueue(result.queue);
@@ -4483,14 +5002,180 @@ function App() {
     } catch (requestError) {
       setError(requestError.message);
     }
-  }, [ownerSalonId, user?.isActive]);
+  }, [ownerSalonId, user?.isActive, isOnline, usingOfflineSession]);
 
   useEffect(() => {
-    api('/api/auth/me')
-      .then((result) => setUser(result.user))
-      .catch(() => {})
-      .finally(() => setSessionReady(true));
+    let active = true;
+    const bootstrapSession = async () => {
+      try {
+        const result = await api('/api/auth/me');
+        if (!active) return;
+        setUser(result.user);
+        setUsingOfflineSession(false);
+        if (result.user?.isActive !== false) {
+          try {
+            await persistOfflineSession(result.user);
+          } catch (storageError) {
+            console.error('Could not save the account for offline startup.', storageError);
+            setError('You are signed in, but this browser could not save your account for offline use.');
+          }
+        }
+      } catch (authError) {
+        if (isTransientNetworkError(authError)) {
+          try {
+            const cached = await getOfflineRecord(offlineSessionKey);
+            const snapshot = offlineUserSnapshot(cached?.user);
+            if (active && snapshot && cached.userId === snapshot.id && snapshot.isActive) {
+              setUser(snapshot);
+              setUsingOfflineSession(true);
+            }
+          } catch (storageError) {
+            console.error('Could not restore the saved offline account.', storageError);
+            if (active) setError('Saved account data could not be opened on this device.');
+          }
+        } else if (authError.status === 401 || authError.status === 403) {
+          try {
+            await clearOfflineSession();
+          } catch (storageError) {
+            console.error('Could not clear the expired offline account.', storageError);
+          }
+          if (active) {
+            setUser(null);
+            setUsingOfflineSession(false);
+          }
+        } else if (active) {
+          setError(authError.message);
+        }
+      } finally {
+        if (active) setSessionReady(true);
+      }
+    };
+    bootstrapSession();
+    return () => {
+      active = false;
+    };
   }, []);
+
+  useEffect(() => {
+    if (!isOnline || !usingOfflineSession || !user?.id) return undefined;
+    let active = true;
+    let checking = false;
+    const verifySession = async () => {
+      if (!active || checking) return;
+      checking = true;
+      try {
+        const result = await api('/api/auth/me');
+        if (!active) return;
+        setUser(result.user);
+        setUsingOfflineSession(false);
+        if (result.user?.isActive !== false) {
+          try {
+            await persistOfflineSession(result.user);
+          } catch (storageError) {
+            console.error('Could not refresh the saved offline account.', storageError);
+          }
+        }
+      } catch (authError) {
+        if (!active) return;
+        if (authError.status === 401 || authError.status === 403) {
+          try {
+            await clearOfflineSession();
+          } catch (storageError) {
+            console.error('Could not clear the expired offline account.', storageError);
+          }
+          if (active) {
+            setUser(null);
+            setUsingOfflineSession(false);
+          }
+        } else if (!isTransientNetworkError(authError)) {
+          setError(authError.message);
+        }
+      } finally {
+        checking = false;
+      }
+    };
+    verifySession();
+    const timer = window.setInterval(verifySession, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isOnline, usingOfflineSession, user?.id]);
+
+  useEffect(() => {
+    if (user?.isActive !== false || !user.id) return;
+    clearOfflineUserData(user.id).catch((storageError) => {
+      console.error('Could not clear restricted account offline data.', storageError);
+      setError('This account is restricted, but its saved offline data could not be cleared.');
+    });
+  }, [user?.id, user?.isActive]);
+
+  useEffect(() => {
+    if (!sessionReady || !user?.id || user.isActive === false || usingOfflineSession) return undefined;
+    let active = true;
+    let flushing = false;
+    const flushQueuedMessages = async () => {
+      if (!window.navigator.onLine || flushing) return;
+      flushing = true;
+      try {
+        const queuedMessages = await getQueuedMessages(user.id);
+        for (const queuedMessage of queuedMessages) {
+          if (!active || !window.navigator.onLine) break;
+          let result;
+          try {
+            result = await api(`/api/messages/${queuedMessage.conversationId}`, {
+              method: 'POST',
+              body: JSON.stringify({
+                message: queuedMessage.text,
+                replyToMessageId: queuedMessage.replyToMessageId || undefined,
+                clientMessageId: queuedMessage.clientMessageId,
+              }),
+            });
+            if (!result?.sentMessage) throw new ApiNetworkError();
+          } catch (sendError) {
+            if (!active) break;
+            if (isTransientNetworkError(sendError)) break;
+            await removeQueuedMessage(queuedMessage.clientMessageId);
+            try {
+              await updateOfflineMessage(user.id, queuedMessage, null, sendError.message);
+            } catch (storageError) {
+              console.error('Could not update a failed offline message.', storageError);
+            }
+            if (active) setError(`An offline message could not be sent: ${sendError.message}`);
+            window.dispatchEvent(new Event('salonflow:offline-sync-complete'));
+            continue;
+          }
+
+          if (!active) break;
+          try {
+            await updateOfflineMessage(user.id, queuedMessage, result.sentMessage);
+          } catch (storageError) {
+            console.error('Could not update the saved copy of a sent offline message.', storageError);
+            if (active) setError('A queued message was sent, but its saved copy could not be updated.');
+          }
+          await removeQueuedMessage(queuedMessage.clientMessageId);
+          window.dispatchEvent(new Event('salonflow:offline-sync-complete'));
+        }
+      } catch (storageError) {
+        console.error('Could not process the saved message queue.', storageError);
+        if (active) setError('Saved messages could not be accessed for syncing.');
+      } finally {
+        flushing = false;
+      }
+    };
+
+    const requestSync = () => { flushQueuedMessages(); };
+    requestSync();
+    window.addEventListener('online', requestSync);
+    window.addEventListener('salonflow:offline-message-queued', requestSync);
+    const timer = window.setInterval(requestSync, 30_000);
+    return () => {
+      active = false;
+      window.removeEventListener('online', requestSync);
+      window.removeEventListener('salonflow:offline-message-queued', requestSync);
+      window.clearInterval(timer);
+    };
+  }, [sessionReady, user?.id, user?.isActive, usingOfflineSession]);
 
   useEffect(() => {
     if (!sessionReady) return undefined;
@@ -4551,6 +5236,7 @@ function App() {
       setMySalonRatings({});
       return undefined;
     }
+    if (!isOnline || usingOfflineSession) return undefined;
     let active = true;
     api('/api/salons/my-ratings')
       .then((result) => {
@@ -4560,7 +5246,7 @@ function App() {
         if (active) setError(requestError.message);
       });
     return () => { active = false; };
-  }, [user?.id, user?.role]);
+  }, [user?.id, user?.role, isOnline, usingOfflineSession]);
 
   useEffect(() => {
     if (user?.isActive === false) return undefined;
@@ -4598,11 +5284,11 @@ function App() {
   }, [loadBookings, loadReport, loadOwnerSalons]);
 
   useEffect(() => {
-    if (user?.role !== 'admin' || user.isActive === false) return;
+    if (user?.role !== 'admin' || user.isActive === false || !isOnline || usingOfflineSession) return;
     api('/api/admin/management/salon-options').then((result) => setAdminSalons(result.salons)).catch((requestError) => setError(requestError.message));
     api('/api/admin/salons/pending').then((result) => setPendingSalons(result.salons)).catch((requestError) => setError(requestError.message));
     api('/api/admin/management/customer-options').then((result) => setAdminCustomers(result.customers)).catch((requestError) => setError(requestError.message));
-  }, [user]);
+  }, [user, isOnline, usingOfflineSession]);
 
   useEffect(() => {
     if (user?.role !== 'owner' || user.isActive === false || !ownerSalonId) return undefined;
@@ -4814,12 +5500,20 @@ function App() {
     if (!confirmed) return;
     try {
       await api('/api/auth/logout', { method: 'POST' });
+      const signedOutUserId = user?.id;
       setUser(null);
+      setUsingOfflineSession(false);
       setBookings([]);
       setOwnerSalons([]);
       setOwnerSalonId('');
       setOwnerSalonsLoaded(false);
       setPage('home');
+      try {
+        await clearOfflineUserData(signedOutUserId);
+      } catch (storageError) {
+        console.error('Could not clear offline account data after sign-out.', storageError);
+        setError('You signed out, but saved account data could not be cleared from this device.');
+      }
       notify('You have signed out.');
     } catch (requestError) {
       setError(requestError.message);
@@ -5112,6 +5806,11 @@ function App() {
           </>}
         </nav>
       </header>
+      {(!isOnline || usingOfflineSession) && <div className="offline-session-banner" role="status">
+        {usingOfflineSession
+          ? 'Offline account view — saved chats, booking history, and salon listings are shown when available. Reconnect to verify your account and sync changes.'
+          : 'You are offline — saved content is available; bookings, payments, and other server actions need an internet connection.'}
+      </div>}
       {user?.isActive !== false && announcementLoadError && sessionReady && <div className="announcement-load-error" role="alert">Could not load the admin announcement. {announcementLoadError}</div>}
       {user?.isActive !== false && announcementInfo.announcement && sessionReady && <aside className="admin-announcement-banner" aria-live="polite">
         <span className="announcement-alert-symbol" aria-hidden="true">⚠</span>
@@ -5138,6 +5837,7 @@ function App() {
           <MessagesPage
             key={user.id}
             user={user}
+            usingOfflineSession={usingOfflineSession}
             initialConversationId={activeConversationId}
             onConversationChange={setActiveConversationId}
             onOpenAdminChat={startAdminConversation}
@@ -5161,7 +5861,7 @@ function App() {
             onSignOut={signOut}
           />
         ) : page === 'orders' && user ? (
-          <OrdersHistoryPage key={`${user.id}-${user.role}`} user={user} serverClockOffsetMs={serverClockOffsetMs} onClockSync={setServerClockOffsetMs} onBack={openHome} onCancelBooking={cancelBooking} />
+          <OrdersHistoryPage key={`${user.id}-${user.role}`} user={user} serverClockOffsetMs={serverClockOffsetMs} onClockSync={setServerClockOffsetMs} onBack={openHome} onCancelBooking={cancelBooking} usingOfflineSession={usingOfflineSession} />
         ) : page === 'profile' && user ? (
           user.role === 'owner' ? (
             <SalonProfilePage

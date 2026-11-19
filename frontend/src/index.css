@@ -66,6 +66,7 @@ a { color: inherit; text-decoration: none; }
 .full-width { width: 100%; }
 .button-small { min-height: 34px; padding: 0 13px; border-radius: 9px; font-size: .8rem; }
 .muted { color: var(--muted); line-height: 1.6; }
+.offline-session-banner { padding: 8px 12px; border-bottom: 1px solid var(--line); color: #76533e; background: #fff3e8; font-size: .78rem; line-height: 1.45; text-align: center; }
 .eyebrow { color: var(--primary); font-size: .72rem; font-weight: 800; letter-spacing: .13em; text-transform: uppercase; }
 
 .hero { position: relative; min-height: 590px; display: grid; grid-template-columns: 1.04fr .96fr; align-items: center; gap: 30px; padding: 66px 0 72px; }
