@@ -277,8 +277,14 @@ function PhoneIcon({ className = '' }) {
 }
 
 function MessagesNavIcon({ className = '', active = false }) {
-  const src = active ? '/messages-icon.png?v=3' : '/messages-icon-inactive.png?v=1';
-  return <img className={className} src={src} alt="" aria-hidden="true" />;
+  return (
+    <svg className={`${className} messages-nav-icon${active ? ' is-active' : ''}`} viewBox="0 0 24 24" aria-hidden="true">
+      <path className="messages-icon-bubble" d="M12 3.5c-5.3 0-9.5 3.3-9.5 7.5 0 2.5 1.6 4.7 4.2 6.1L4 21l6.5-2.4c.5.1 1 .2 1.5.2 5.3 0 9.5-3.3 9.5-7.5S17.3 3.5 12 3.5Z" />
+      <circle className="messages-icon-dot" cx="6" cy="12" r="2.6" />
+      <circle className="messages-icon-dot" cx="12" cy="12" r="2.6" />
+      <circle className="messages-icon-dot" cx="18" cy="12" r="2.6" />
+    </svg>
+  );
 }
 
 function ConfirmationDialog({ confirmation, onResolve }) {
@@ -3581,7 +3587,7 @@ function NotificationsPage({ onUnreadChange, isAdmin, isCustomer, onOpenBooking,
         return <article
           id={`notification-${notification.id}`}
           tabIndex={-1}
-          className={`notification-card panel-box ${notification.readAt ? '' : 'unread'} ${highlightedNotificationId === notification.id ? 'reference-target' : ''}`}
+          className={`notification-card panel-box ${notification.type === 'upi_reference_submitted' ? 'upi-reference-submitted' : ''} ${notification.readAt ? '' : 'unread'} ${highlightedNotificationId === notification.id ? 'reference-target' : ''}`}
           key={notification.id}
         >
           <span className="notification-icon" aria-hidden="true">◷</span>
@@ -3781,7 +3787,7 @@ export function RejectionFeedbackPage() {
 
   return (
     <div className="app-shell feedback-shell">
-      <header className="topbar feedback-topbar"><a className="brand" href="/"><span className="brand-mark">S</span>SalonFlow</a></header>
+      <header className="topbar feedback-topbar"><a className="brand" href="/"><img className="brand-mark" src="/icons/salonflow-logo.svg" alt="" aria-hidden="true" />SalonFlow</a></header>
       <main className="feedback-main">
         <section className="panel-box rejection-feedback-card">
           <span className="eyebrow">Customer feedback</span>
@@ -3869,6 +3875,68 @@ function SalonQrDialog({ salon, onClose }) {
           }}>↓ Download visiting card</a>
         </div>
       </section>
+    </div>
+  );
+}
+
+function InstallAppButton() {
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [installed, setInstalled] = useState(() => (
+    window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true
+  ));
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    const captureInstallPrompt = (event) => {
+      event.preventDefault();
+      setInstallPrompt(event);
+    };
+    const markInstalled = () => {
+      setInstalled(true);
+      setInstallPrompt(null);
+      setMessage('SalonFlow is installed on this device.');
+    };
+
+    window.addEventListener('beforeinstallprompt', captureInstallPrompt);
+    window.addEventListener('appinstalled', markInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', captureInstallPrompt);
+      window.removeEventListener('appinstalled', markInstalled);
+    };
+  }, []);
+
+  const installApp = async () => {
+    if (installed) {
+      setMessage('SalonFlow is already installed. Open it from your home screen.');
+      return;
+    }
+    if (!installPrompt) {
+      setMessage('To install, open your browser menu and choose “Install app” or “Add to Home Screen”.');
+      return;
+    }
+
+    const prompt = installPrompt;
+    setInstallPrompt(null);
+    setMessage('');
+    try {
+      await prompt.prompt();
+      const { outcome } = await prompt.userChoice;
+      setMessage(outcome === 'accepted'
+        ? 'Follow the browser prompt to finish installing SalonFlow.'
+        : 'Installation was cancelled. You can try again from your browser menu.');
+    } catch (error) {
+      console.error('Could not start the SalonFlow installation prompt.', error);
+      setMessage('Your browser could not start installation. Try its “Install app” menu option.');
+    }
+  };
+
+  return (
+    <div className="footer-install-control">
+      <button className="footer-install-button" type="button" onClick={installApp}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.75h10A1.75 1.75 0 0 1 18.75 5.5v13A1.75 1.75 0 0 1 17 20.25H7a1.75 1.75 0 0 1-1.75-1.75v-13A1.75 1.75 0 0 1 7 3.75Z" /><path d="M12 7.5v7m-3-3 3 3 3-3M10 17.5h4" /></svg>
+        <span>Install app</span>
+      </button>
+      {message && <small className="footer-install-message" role="status">{message}</small>}
     </div>
   );
 }
@@ -5002,15 +5070,15 @@ function App() {
   };
 
   return (
-    <div className={`app-shell ${bootLoaderVisible ? 'is-boot-loading' : ''}`} aria-busy={bootLoaderVisible}>
+    <div className={`app-shell ${bootLoaderVisible ? 'is-boot-loading' : ''} ${bookingPanelOpen ? 'booking-dialog-open' : ''}`} aria-busy={bootLoaderVisible}>
       <header className="topbar topbar-no-search">
-        <a className="brand" href="#home" onClick={openHome} aria-label="SalonFlow home"><span className="brand-mark">S</span>SalonFlow</a>
+        <a className="brand" href="#home" onClick={openHome} aria-label="SalonFlow home"><img className="brand-mark" src="/icons/salonflow-logo.svg" alt="" aria-hidden="true" />SalonFlow</a>
         <nav className="nav">
           {user?.isActive === false ? <>
             <a className={page === 'home' ? 'active' : ''} href="#home" onClick={openHome}><svg className="nav-item-icon nav-icon-home" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z" /><path d="M8 9h8M8 13h5" /></svg><span>Access</span></a>
             <a className={page === 'messages' ? 'active' : ''} href="#messages" onClick={(event) => { event.preventDefault(); openProtectedPage('messages'); }}><MessagesNavIcon active={page === 'messages'} className="nav-item-icon nav-icon-messages" /><span>Messages</span>{unreadMessages > 0 && <span className="nav-unread-badge">{unreadMessages > 99 ? '99+' : unreadMessages}</span>}</a>
             <button className={`nav-bell-button ${page === 'notifications' ? 'active' : ''} ${upiReturnAttention ? 'attention' : ''}`} type="button" aria-label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`} title="Notifications" onClick={() => openProtectedPage('notifications')}>
-              <svg className="nav-bell-emoji" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg>
+              <span className="nav-bell-emoji" aria-hidden="true"><span className="nav-bell-glyph">🔔</span></span>
               {unreadNotifications > 0 && <span className="nav-unread-badge">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}
             </button>
             <button className="nav-signout-button" type="button" onClick={signOut}><svg className="nav-item-icon nav-icon-signout" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5v16h5M14 8l4 4-4 4M8 12h10" /></svg><span>Sign out</span></button>
@@ -5038,7 +5106,7 @@ function App() {
           {user?.role === 'admin' && <a className={page === 'admin' ? 'active' : ''} aria-current={page === 'admin' ? 'page' : undefined} href="#dashboard" onClick={() => setPage('admin')}><svg className="nav-item-icon nav-icon-admin" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h8v8H3zM13 3h8v5h-8zM13 10h8v11h-8zM3 13h8v8H3z" /></svg><span>Admin</span></a>}
           {user?.role === 'owner' && <a className={page === 'salon' ? 'active' : ''} aria-current={page === 'salon' ? 'page' : undefined} href="#owner" onClick={() => setPage('salon')}><svg className="nav-item-icon nav-icon-salon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10h18v10H3zM2 10l2-6h16l2 6M8 20v-6h8v6M7 8v2M12 8v2M17 8v2" /></svg><span>My salon</span></a>}
           <button className={`nav-bell-button ${page === 'notifications' ? 'active' : ''} ${upiReturnAttention ? 'attention' : ''}`} type="button" aria-label={`Notifications${unreadNotifications ? `, ${unreadNotifications} unread` : ''}`} title={upiReturnAttention ? 'Tap to submit your UPI reference' : 'Notifications'} onClick={() => openProtectedPage('notifications')}>
-            <svg className="nav-bell-emoji" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg>
+            <span className="nav-bell-emoji" aria-hidden="true"><span className="nav-bell-glyph">🔔</span></span>
             {unreadNotifications > 0 && <span className="nav-unread-badge">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}
           </button>
           </>}
@@ -5441,14 +5509,17 @@ function App() {
 
       {user?.isActive !== false && <footer className="footer">
         <div className="footer-brand-group">
-          <a className="brand" href="#home" onClick={openHome}><span className="brand-mark">S</span>SalonFlow</a>
+          <a className="brand" href="#home" onClick={openHome}><img className="brand-mark" src="/icons/salonflow-logo.svg" alt="" aria-hidden="true" />SalonFlow</a>
           <p>A little more time for the things you love.</p>
         </div>
-        <button className="footer-contact" type="button" onClick={openAdminContact}>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5" /><path d="m5 7 7 5.5L19 7" /></svg>
-          <span>Contact admin</span>
-        </button>
-        <span className="footer-copyright">© {new Date().getFullYear()} SalonFlow</span>
+        <InstallAppButton />
+        <div className="footer-actions">
+          <button className="footer-contact" type="button" onClick={openAdminContact}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5" /><path d="m5 7 7 5.5L19 7" /></svg>
+            <span>Contact admin</span>
+          </button>
+          <span className="footer-copyright">© {new Date().getFullYear()} SalonFlow</span>
+        </div>
       </footer>}
       <nav className={`mobile-bottom-nav ${user?.isActive === false ? 'restricted-mobile-nav' : ''}`} aria-label="Main navigation">
         {user?.isActive === false ? <>
