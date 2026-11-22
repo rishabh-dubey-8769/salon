@@ -14,6 +14,7 @@ const {
 } = require('../utils/appointmentDate');
 const { getUpiConfig, createUpiPaymentDetails, getUpiAdvanceAmount } = require('../utils/upiPayment');
 const {
+  createBookingNotification,
   createAdminBookingNotification,
   createCustomerUpiReferenceNotification,
   updateCustomerUpiReferenceNotification,
@@ -672,6 +673,21 @@ const updateQueueBooking = async (req, res, next) => {
       await releaseBookingSlot(booking.userId, status === 'rejected' ? booking.walletCreditUsed : 0);
     }
     const queue = await refreshWaitEstimates(booking.salonId);
+    if (status === 'completed' || status === 'rejected') {
+      try {
+        await createBookingNotification({
+          booking: updatedBooking,
+          salon,
+          type: status === 'completed' ? 'booking_completed' : 'booking_rejected',
+          title: status === 'completed' ? 'Your service is complete' : 'Your booking was declined',
+          message: status === 'completed'
+            ? `Your service at ${salon.name} is complete. Thank you for visiting.`
+            : `Your booking at ${salon.name} was declined. Reason: ${rejectionReason}`,
+        });
+      } catch (notificationError) {
+        console.error('Failed to notify customer of booking status', booking.id, notificationError);
+      }
+    }
     if (status === 'rejected') {
       try {
         const customer = await User.findById(booking.userId).select('name email');

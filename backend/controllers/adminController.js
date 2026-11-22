@@ -595,6 +595,18 @@ const updateManagedBookingStatus = async (req, res, next) => {
       await User.updateOne({ _id: booking.userId, activeBookingCount: { $gt: 0 } }, { $inc: { activeBookingCount: -1 } });
     }
     await refreshWaitEstimates(booking.salonId);
+    if (status === 'completed') {
+      try {
+        await createBookingNotification({
+          booking: updatedBooking,
+          type: 'booking_completed',
+          title: 'Your service is complete',
+          message: `Your service at ${booking.salonSnapshot?.name || 'the salon'} is complete. Thank you for visiting.`,
+        });
+      } catch (notificationError) {
+        console.error('Failed to notify customer of completed booking', booking.id, notificationError);
+      }
+    }
     return res.json({ success: true, message: `Booking marked ${status.replace('_', ' ')}.`, booking: updatedBooking });
   } catch (error) {
     return next(error);

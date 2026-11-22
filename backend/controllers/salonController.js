@@ -3,8 +3,10 @@ const Salon = require('../models/salon');
 const Booking = require('../models/booking');
 const Rating = require('../models/rating');
 const User = require('../models/user');
+const Notification = require('../models/notification');
 const distanceKm = require('../utils/distance');
 const { isAppointmentDateDue } = require('../utils/appointmentDate');
+const { pruneNotificationHistoryForRole } = require('../utils/notificationRetention');
 const isNumericInput = (value) =>
   (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) &&
   Number.isFinite(Number(value));
@@ -407,7 +409,22 @@ const setCustomerBlock = async (req, res, next) => {
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
 
     if (blocked) {
-      await Salon.updateOne({ _id: salon._id }, { $addToSet: { blockedCustomerIds: customer._id } });
+      const result = await Salon.updateOne({ _id: salon._id }, { $addToSet: { blockedCustomerIds: customer._id } });
+      if (result.modifiedCount) {
+        try {
+          await Notification.create({
+            userId: customer._id,
+            type: 'salon_customer_blocked',
+            title: 'Salon booking access updated',
+            message: `${salon.name} has blocked new bookings from your account.`,
+            details: { salonName: salon.name },
+            expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+          });
+          await pruneNotificationHistoryForRole({ _id: customer._id, role: 'user' });
+        } catch (notificationError) {
+          console.error('Failed to notify customer about salon booking access', salon.id, notificationError);
+        }
+      }
     } else {
       await Salon.updateOne({ _id: salon._id }, { $pull: { blockedCustomerIds: customer._id } });
     }

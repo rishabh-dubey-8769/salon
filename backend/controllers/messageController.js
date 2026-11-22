@@ -3,6 +3,7 @@ const Booking = require('../models/booking');
 const Conversation = require('../models/conversation');
 const Salon = require('../models/salon');
 const User = require('../models/user');
+const webPush = require('../utils/webPush');
 
 const participantFields = 'name email role uid contactPhone phone profileImage isActive';
 const validMessage = (value) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 2000;
@@ -59,7 +60,7 @@ const appendMessage = async (conversation, senderId, recipientId, text, replyToM
     const existingMessage = conversation.messages.find((item) =>
       item.clientMessageId === clientMessageId && item.senderId.equals(senderId)
     );
-    if (existingMessage) return existingMessage;
+    if (existingMessage) return { message: existingMessage, created: false };
   }
   const message = {
     senderId,
@@ -96,10 +97,24 @@ const appendMessage = async (conversation, senderId, recipientId, text, replyToM
     const existingMessage = currentConversation?.messages.find((item) =>
       item.clientMessageId === clientMessageId && item.senderId.equals(senderId)
     );
-    if (existingMessage) return existingMessage;
+    if (existingMessage) return { message: existingMessage, created: false };
   }
   if (!updated) throw new Error('The conversation could not be updated. Please try again.');
-  return updated.messages[updated.messages.length - 1];
+  return { message: updated.messages[updated.messages.length - 1], created: true };
+};
+
+const notifyMessageRecipient = (recipientId, senderName, conversationId, messageId) => {
+  setImmediate(() => {
+    webPush.sendPushToUsers([{
+      userId: recipientId,
+      id: String(messageId),
+      conversationId: String(conversationId),
+      title: `New message from ${senderName || 'Someone'}`,
+      message: 'Open SalonFlow to read this message.',
+    }]).catch((error) => {
+      console.error('Could not send device notification for message:', error.message);
+    });
+  });
 };
 
 const getUnreadCount = async (userId, adminIds) => {
@@ -261,7 +276,7 @@ const sendTo = async (req, res, next, recipient) => {
     }
 
     const conversation = await getOrCreateConversation(req.user._id, recipient._id);
-    const message = await appendMessage(
+    const { message, created } = await appendMessage(
       conversation,
       req.user._id,
       recipient._id,
@@ -269,6 +284,14 @@ const sendTo = async (req, res, next, recipient) => {
       null,
       req.body.clientMessageId || ''
     );
+    if (created) {
+      notifyMessageRecipient(
+        recipient._id,
+        req.user.name,
+        conversation._id,
+        message._id
+      );
+    }
     return res.status(201).json({
       success: true,
       message: 'Message sent.',
@@ -614,7 +637,7 @@ const sendConversationMessage = async (req, res, next) => {
     if (!allowedRoles.includes(recipient.role)) {
       return res.status(403).json({ success: false, message: 'You cannot message this account.' });
     }
-    const message = await appendMessage(
+    const { message, created } = await appendMessage(
       conversation,
       req.user._id,
       recipient._id,
@@ -622,6 +645,14 @@ const sendConversationMessage = async (req, res, next) => {
       replyToMessage,
       req.body.clientMessageId || ''
     );
+    if (created) {
+      notifyMessageRecipient(
+        recipient._id,
+        req.user.name,
+        conversation._id,
+        message._id
+      );
+    }
     return res.status(201).json({
       success: true,
       message: 'Message sent.',

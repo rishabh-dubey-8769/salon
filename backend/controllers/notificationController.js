@@ -14,6 +14,7 @@ const {
 } = require('../utils/notificationRetention');
 
 const NOTIFICATION_RETENTION_DAYS = 30;
+const ADMIN_BROADCAST_HISTORY_LIMIT = 5;
 const allowedAudiences = new Map([
   ['customers', ['user']],
   ['salon_owners', ['owner']],
@@ -222,13 +223,69 @@ const sendAdminBroadcastNotification = async (req, res, next) => {
         CUSTOMER_NOTIFICATION_LIMIT
       );
     }
+    const updatedAdmin = await User.findOneAndUpdate(
+      { _id: req.user._id, role: 'admin' },
+      {
+        $push: {
+          adminBroadcastHistory: {
+            $each: [{
+              audience: req.body.audience,
+              message,
+              sentAt: new Date(),
+              recipientCount: recipients.length,
+            }],
+            $sort: { sentAt: -1, _id: -1 },
+            $slice: ADMIN_BROADCAST_HISTORY_LIMIT,
+          },
+        },
+      },
+      { new: true, runValidators: true }
+    ).select('+adminBroadcastHistory').lean();
+    if (!updatedAdmin) throw new Error('The broadcast was sent, but its admin history could not be saved.');
+    const recentBroadcasts = (updatedAdmin.adminBroadcastHistory || [])
+      .sort((first, second) =>
+        new Date(second.sentAt).getTime() - new Date(first.sentAt).getTime() ||
+        String(second._id).localeCompare(String(first._id))
+      )
+      .slice(0, ADMIN_BROADCAST_HISTORY_LIMIT)
+      .map((broadcast) => ({
+        id: String(broadcast._id),
+        audience: broadcast.audience,
+        message: broadcast.message,
+        sentAt: broadcast.sentAt,
+        recipientCount: broadcast.recipientCount,
+      }));
     return res.status(201).json({
       success: true,
       recipientCount: recipients.length,
+      recentBroadcasts,
       message: recipients.length
         ? `Notification sent to ${recipients.length} account${recipients.length === 1 ? '' : 's'}.`
         : 'No accounts matched the selected audience.',
     });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const getRecentAdminBroadcasts = async (req, res, next) => {
+  try {
+    const admin = await User.findById(req.user._id).select('+adminBroadcastHistory').lean();
+    if (!admin) return res.status(404).json({ success: false, message: 'Administrator account not found.' });
+    const broadcasts = (admin.adminBroadcastHistory || [])
+      .sort((first, second) =>
+        new Date(second.sentAt).getTime() - new Date(first.sentAt).getTime() ||
+        String(second._id).localeCompare(String(first._id))
+      )
+      .slice(0, ADMIN_BROADCAST_HISTORY_LIMIT)
+      .map((broadcast) => ({
+        id: String(broadcast._id),
+        audience: broadcast.audience,
+        message: broadcast.message,
+        sentAt: broadcast.sentAt,
+        recipientCount: broadcast.recipientCount,
+      }));
+    return res.json({ success: true, broadcasts });
   } catch (error) {
     return next(error);
   }
@@ -282,4 +339,5 @@ module.exports = {
   markAllNotificationsRead,
   getUnreadNotificationCount,
   sendAdminBroadcastNotification,
+  getRecentAdminBroadcasts,
 };

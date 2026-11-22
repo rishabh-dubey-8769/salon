@@ -1,6 +1,16 @@
 const mongoose = require('mongoose');
 const { generateAccountUid } = require('../utils/accountUid');
 
+const adminBroadcastHistoryEntrySchema = new mongoose.Schema(
+  {
+    audience: { type: String, enum: ['customers', 'salon_owners', 'both'], required: true },
+    message: { type: String, required: true, trim: true, maxlength: 2000 },
+    sentAt: { type: Date, required: true, default: Date.now },
+    recipientCount: { type: Number, required: true, min: 0 },
+  },
+  { versionKey: false }
+);
+
 const userSchema = new mongoose.Schema(
   {
     uid: { type: String, unique: true, sparse: true, immutable: true, match: /^[ACS]\d{24}$/ },
@@ -21,6 +31,7 @@ const userSchema = new mongoose.Schema(
     },
     activeBookingCount: { type: Number, min: 0, default: 0, select: false },
     walletCredits: { type: Number, min: 0, default: 0 },
+    adminBroadcastHistory: { type: [adminBroadcastHistoryEntrySchema], default: [], select: false },
     isActive: { type: Boolean, default: true },
   },
   { timestamps: true, versionKey: false }
