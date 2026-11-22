@@ -48,6 +48,21 @@ const formatClockDuration = (seconds) => {
   const remainingSeconds = totalSeconds % 60;
   return `${String(minutes).padStart(2, '0')}:${String(remainingSeconds).padStart(2, '0')}`;
 };
+function useDelayedLoader(active, delay = 250) {
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    if (!active) {
+      setVisible(false);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setVisible(true), delay);
+    return () => window.clearTimeout(timer);
+  }, [active, delay]);
+
+  return visible;
+}
+
 const getNotificationPanelMessage = (notification, isAdmin) => {
   const details = notification.details || {};
   if (
@@ -130,6 +145,10 @@ const PAGE_HASHES = {
 };
 const HASH_PAGES = Object.fromEntries(Object.entries(PAGE_HASHES).map(([page, hash]) => [hash, page]));
 const getPageFromLocation = () => HASH_PAGES[window.location.hash] || 'home';
+const getConversationIdFromLocation = () => {
+  const conversationId = new URLSearchParams(window.location.search).get('conversationId') || '';
+  return /^[a-f\d]{24}$/i.test(conversationId) ? conversationId : '';
+};
 const APP_SETTINGS_KEY = 'salonflow.preferences.v1';
 const DEFAULT_APP_SETTINGS = {
   theme: 'day',
@@ -802,13 +821,92 @@ const announcementDurations = {
   '1w': 7 * 24 * 60 * 60_000,
 };
 
-function AdminNotificationBroadcast() {
+const normalizeAdminBroadcastHistory = (broadcasts) => broadcasts
+  .filter((item) =>
+    item &&
+    typeof item.message === 'string' &&
+    ['customers', 'salon_owners', 'both'].includes(item.audience) &&
+    Number.isFinite(Date.parse(item.sentAt))
+  )
+  .map((item, index) => ({
+    id: String(item.id || item._id || `${item.sentAt}-${index}`),
+    audience: item.audience,
+    message: item.message,
+    sentAt: new Date(item.sentAt).toISOString(),
+    recipientCount: Number.isFinite(item.recipientCount) ? item.recipientCount : 0,
+  }))
+  .sort((first, second) => new Date(second.sentAt).getTime() - new Date(first.sentAt).getTime())
+  .slice(0, 5);
+
+function AdminNotificationBroadcast({ userId }) {
   const [formOpen, setFormOpen] = useState(false);
   const [audience, setAudience] = useState('both');
   const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [recentSent, setRecentSent] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyWarning, setHistoryWarning] = useState('');
+  const showSendingLoader = useDelayedLoader(sending);
+  const historyKey = userId ? `admin-broadcast-history:${userId}` : '';
+  const historyRequestVersionRef = useRef(0);
+
+  useEffect(() => {
+    if (!historyKey) return undefined;
+    let active = true;
+    let refreshing = false;
+    const refreshHistory = async (initial = false) => {
+      if (!active || refreshing) return;
+      refreshing = true;
+      if (initial) setHistoryLoading(true);
+      const requestVersion = ++historyRequestVersionRef.current;
+      try {
+        const result = await api('/api/admin/notifications/broadcasts/recent');
+        if (!Array.isArray(result.broadcasts)) throw new Error('The server returned an invalid broadcast history.');
+        if (!active || requestVersion !== historyRequestVersionRef.current) return;
+        const broadcasts = normalizeAdminBroadcastHistory(result.broadcasts);
+        setRecentSent(broadcasts);
+        setHistoryWarning('');
+        try {
+          await putOfflineRecord(historyKey, userId, broadcasts);
+        } catch (storageError) {
+          console.error('Could not cache recent admin notifications on this device.', storageError);
+          if (active) setHistoryWarning('The latest history is synced to your account, but could not be cached on this device.');
+        }
+      } catch (requestError) {
+        console.error('Could not load recent admin notifications from the server.', requestError);
+        if (active && requestVersion === historyRequestVersionRef.current) {
+          setHistoryWarning('Could not refresh recent notifications from your account; showing saved history if available.');
+        }
+      } finally {
+        refreshing = false;
+        if (active && initial) setHistoryLoading(false);
+      }
+    };
+
+    const restoreAndRefresh = async () => {
+      try {
+        const cached = await getOfflineRecord(historyKey);
+        if (active && Array.isArray(cached)) setRecentSent(normalizeAdminBroadcastHistory(cached));
+      } catch (storageError) {
+        console.error('Could not restore recent admin notifications from this device.', storageError);
+      }
+      if (active) await refreshHistory(true);
+    };
+    restoreAndRefresh();
+    const timer = window.setInterval(() => refreshHistory(), 15_000);
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') refreshHistory();
+    };
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      historyRequestVersionRef.current += 1;
+    };
+  }, [historyKey, userId]);
 
   const sendNotification = async (event) => {
     event.preventDefault();
@@ -821,6 +919,20 @@ function AdminNotificationBroadcast() {
         body: JSON.stringify({ audience, message }),
       });
       setNotice(result.message || 'Notification sent.');
+      historyRequestVersionRef.current += 1;
+      const nextHistory = Array.isArray(result.recentBroadcasts)
+        ? normalizeAdminBroadcastHistory(result.recentBroadcasts)
+        : [];
+      setRecentSent(nextHistory);
+      if (historyKey) {
+        try {
+          await putOfflineRecord(historyKey, userId, nextHistory);
+          setHistoryWarning(Array.isArray(result.recentBroadcasts) ? '' : 'Notification sent, but updated account history was not returned.');
+        } catch (storageError) {
+          console.error('The notification was sent, but its local history could not be saved.', storageError);
+          setHistoryWarning('Notification sent and synced to your account, but this device cache could not be updated.');
+        }
+      }
       setMessage('');
       setFormOpen(false);
     } catch (requestError) {
@@ -853,11 +965,30 @@ function AdminNotificationBroadcast() {
         </label>
         {error && <p className="form-error" role="alert">{error}</p>}
         <div className="admin-announcement-form-actions">
-          <button className="button button-primary" type="submit" disabled={sending || !message.trim()}>{sending ? 'Sending…' : 'Send notification'}</button>
+          <button className="button button-primary" type="submit" disabled={sending || !message.trim()}>{sending ? <>{showSendingLoader && <span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />}Sending…</> : 'Send notification'}</button>
           <button className="button button-soft" type="button" onClick={() => setFormOpen(false)} disabled={sending}>Cancel</button>
         </div>
       </form>}
       {notice && <p className="profile-success" role="status">{notice}</p>}
+      {recentSent.length > 0 && <section className="admin-notification-history" aria-label="Recent notifications sent by this admin">
+        <div className="admin-notification-history-heading">
+          <strong>Recently sent</strong>
+          <span>Synced to your admin account</span>
+        </div>
+        <ol>
+          {recentSent.map((item, index) => (
+            <li key={`${item.sentAt}-${index}`}>
+              <span className="admin-notification-history-audience">
+                {item.audience === 'both' ? 'Both' : item.audience === 'customers' ? 'Customers' : 'Salon owners'}
+              </span>
+              <span className="admin-notification-history-message" title={item.message}>{item.message}</span>
+              <time dateTime={item.sentAt}>{new Date(item.sentAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</time>
+            </li>
+          ))}
+        </ol>
+      </section>}
+      {historyLoading && recentSent.length === 0 && <p className="admin-notification-history-loading" role="status"><span className="inline-loading-spinner" aria-hidden="true" />Loading recent notifications…</p>}
+      {historyWarning && <p className="admin-notification-history-warning" role="status">{historyWarning}</p>}
     </div>
   );
 }
@@ -871,7 +1002,7 @@ function LoadingState({ children, className = '' }) {
   );
 }
 
-function AnnouncementManager({ onChanged }) {
+function AnnouncementManager({ onChanged, userId }) {
   const [announcements, setAnnouncements] = useState([]);
   const [formOpen, setFormOpen] = useState(false);
   const [audience, setAudience] = useState('both');
@@ -884,26 +1015,58 @@ function AnnouncementManager({ onChanged }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
+  const [cacheWarning, setCacheWarning] = useState('');
   const [notice, setNotice] = useState('');
+  const showSavingLoader = useDelayedLoader(saving);
+  const cacheKey = userId ? `admin-announcements:${userId}` : '';
 
-  const loadAnnouncements = async () => {
-    setError('');
+  const loadAnnouncements = useCallback(async () => {
     try {
       const result = await api('/api/admin/announcements');
       if (!Array.isArray(result.announcements)) throw new Error('The server returned an invalid announcement list.');
       setAnnouncements(result.announcements);
+      setLoadError('');
+      if (cacheKey) {
+        try {
+          await putOfflineRecord(cacheKey, userId, result.announcements);
+          setCacheWarning('');
+        } catch (storageError) {
+          console.error('Could not cache admin announcements on this device.', storageError);
+          setCacheWarning('Messages are available, but could not be saved on this device.');
+        }
+      }
     } catch (requestError) {
-      setError(requestError.message);
+      setLoadError(requestError.message);
     } finally {
       setLoading(false);
     }
-  };
+  }, [cacheKey, userId]);
 
   useEffect(() => {
-    loadAnnouncements();
+    let active = true;
+    const initialize = async () => {
+      if (cacheKey) {
+        try {
+          const cached = await getOfflineRecord(cacheKey);
+          if (active && Array.isArray(cached)) {
+            setAnnouncements(cached);
+            setLoading(false);
+          }
+        } catch (storageError) {
+          console.error('Could not restore admin announcements from this device.', storageError);
+          if (active) setCacheWarning('Saved messages could not be restored; loading from the server.');
+        }
+      }
+      if (active) await loadAnnouncements();
+    };
+    initialize();
     const timer = window.setInterval(loadAnnouncements, 15_000);
-    return () => window.clearInterval(timer);
-  }, []);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [cacheKey, loadAnnouncements]);
 
   const resetForm = () => {
     const now = new Date();
@@ -1029,7 +1192,7 @@ function AnnouncementManager({ onChanged }) {
           {error && <p className="form-error" role="alert">{error}</p>}
           {notice && <p className="profile-success" role="status">{notice}</p>}
           <div className="admin-announcement-form-actions">
-            <button className="button button-primary" type="submit" disabled={saving || !message.trim()}>{saving ? 'Saving…' : editingId ? 'Save changes' : 'Publish message'}</button>
+            <button className="button button-primary" type="submit" disabled={saving || !message.trim()}>{saving ? <>{showSavingLoader && <span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />}Saving…</> : editingId ? 'Save changes' : 'Publish message'}</button>
             {editingId && <button className="button button-soft" type="button" onClick={resetForm} disabled={saving}>Cancel edit</button>}
             {!editingId && <button className="button button-soft" type="button" onClick={resetForm} disabled={saving}>Cancel</button>}
           </div>
@@ -1037,6 +1200,8 @@ function AnnouncementManager({ onChanged }) {
 
         <div className="admin-announcement-list">
           <h3>Scheduled &amp; published</h3>
+          {loadError && <p className="form-error" role="alert">{loadError}</p>}
+          {cacheWarning && <p className="admin-notification-history-warning" role="status">{cacheWarning}</p>}
           {loading && <LoadingState className="page-loading-state-compact">Loading messages…</LoadingState>}
           {!loading && !announcements.length && <p className="muted">No scheduled or active messages.</p>}
           {announcements.map((announcement) => {
@@ -1069,7 +1234,7 @@ function AnnouncementManager({ onChanged }) {
           })}
         </div>
       </div>
-      <AdminNotificationBroadcast />
+      <AdminNotificationBroadcast userId={userId} />
     </section>
   );
 }
@@ -1273,7 +1438,7 @@ function ProfilePage({ user, onUserUpdated, onBack, onSignOut, onAnnouncementCha
         <button className="button button-soft profile-signout" onClick={onSignOut}>Sign out</button>
       </div>
 
-      {user.role === 'admin' && <AnnouncementManager onChanged={onAnnouncementChanged} />}
+      {user.role === 'admin' && <AnnouncementManager userId={user.id} onChanged={onAnnouncementChanged} />}
 
       <section className="profile-details panel-box">
         <div className="profile-details-heading">
@@ -3035,6 +3200,8 @@ function MessagesPage({
   initialConversationId,
   onConversationChange,
   onOpenAdminChat,
+  openingAdminChat = false,
+  openingAdminChatLoader = false,
   ownerSalons = [],
   onOwnerBlock,
   onAdminBlock,
@@ -3642,7 +3809,7 @@ function MessagesPage({
     <section className="messages-page">
       <div className="messages-page-heading">
         <div><span className="eyebrow">Private one-to-one chats</span><h1>Messages</h1></div>
-        {user.role !== 'admin' && <button className="button button-soft button-small" type="button" onClick={beginAdminConversation}>Chat with admin</button>}
+        {user.role !== 'admin' && <button className="button button-soft button-small" type="button" onClick={beginAdminConversation} disabled={openingAdminChat} aria-busy={openingAdminChat}>{openingAdminChat && openingAdminChatLoader && <span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />}{openingAdminChat ? 'Opening chat…' : 'Chat with admin'}</button>}
       </div>
       {!isOnline && <p className="muted" role="status">Offline — showing saved chats. Messages sent here will sync when you reconnect; starting a new conversation requires internet.</p>}
       <div className="messages-layout">
@@ -4057,6 +4224,8 @@ function NotificationsPage({
   const [focusNotificationId, setFocusNotificationId] = useState('');
   const [highlightedNotificationId, setHighlightedNotificationId] = useState('');
   const [pendingStarIds, setPendingStarIds] = useState(() => new Set());
+  const [markingAllRead, setMarkingAllRead] = useState(false);
+  const showMarkAllReadLoader = useDelayedLoader(markingAllRead);
   const notificationRequestRef = useRef(0);
 
   const loadNotifications = useCallback(async (requestedPage = page) => {
@@ -4165,12 +4334,15 @@ function NotificationsPage({
   };
 
   const markAllRead = async () => {
-    if (!isOnline) return;
+    if (!isOnline || markingAllRead) return;
+    setMarkingAllRead(true);
     try {
       await api('/api/notifications/read-all', { method: 'PATCH' });
       await loadNotifications();
     } catch (requestError) {
       setError(requestError.message);
+    } finally {
+      setMarkingAllRead(false);
     }
   };
 
@@ -4236,7 +4408,7 @@ function NotificationsPage({
 
   return (
     <section className="notifications-page">
-      <div className="messages-page-heading"><div><span className="eyebrow">Account updates</span><h1>Notifications</h1></div>{unreadCount > 0 && <button className="button button-soft button-small" type="button" onClick={markAllRead} disabled={!isOnline}>Mark all read</button>}</div>
+      <div className="messages-page-heading"><div><span className="eyebrow">Account updates</span><h1>Notifications</h1></div>{unreadCount > 0 && <button className="button button-soft button-small" type="button" onClick={markAllRead} disabled={!isOnline || markingAllRead} aria-busy={markingAllRead}>{markingAllRead && showMarkAllReadLoader && <span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />}{markingAllRead ? 'Marking read…' : 'Mark all read'}</button>}</div>
       <DevicePushSettings isOnline={isOnline} usingOfflineSession={usingOfflineSession} />
       {isAdmin && <div className="notification-tabs" role="tablist" aria-label="Notification lists">
         <button type="button" role="tab" aria-selected={view === 'all'} className={view === 'all' ? 'active' : ''} onClick={() => changeView('all')}>All notifications</button>
@@ -4399,7 +4571,7 @@ function SettingsPage({ settings, storageError, onChange, onReset, onBack }) {
   );
 }
 
-function RestrictedAccountPage({ onOpenAdminChat, onOpenNotifications, onSignOut }) {
+function RestrictedAccountPage({ onOpenAdminChat, onOpenNotifications, onSignOut, openingAdminChat = false, openingAdminChatLoader = false }) {
   return (
     <section className="restricted-account-page panel-box">
       <span className="eyebrow">Account access</span>
@@ -4407,7 +4579,7 @@ function RestrictedAccountPage({ onOpenAdminChat, onOpenNotifications, onSignOut
       <p className="muted">You can view notifications, contact the administrator, or sign out. Contact the administrator to clarify the restriction.</p>
       <div className="restricted-account-actions">
         <button className="button button-soft" type="button" onClick={onOpenNotifications}>View notifications</button>
-        <button className="button button-primary" type="button" onClick={onOpenAdminChat}>Message admin</button>
+        <button className="button button-primary" type="button" onClick={onOpenAdminChat} disabled={openingAdminChat} aria-busy={openingAdminChat}>{openingAdminChat && openingAdminChatLoader && <span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />}{openingAdminChat ? 'Opening chat…' : 'Message admin'}</button>
         <button className="button button-soft" type="button" onClick={onSignOut}>Sign out</button>
       </div>
     </section>
@@ -4866,9 +5038,12 @@ function App() {
   const [appSettingsState, setAppSettingsState] = useState(loadAppSettings);
   const appSettings = appSettingsState.settings;
   const [salonSearchOpen, setSalonSearchOpen] = useState(false);
-  const [activeConversationId, setActiveConversationId] = useState('');
+  const [activeConversationId, setActiveConversationId] = useState(getConversationIdFromLocation);
+  const pendingMessageConversationRef = useRef(getConversationIdFromLocation());
   const [unreadMessages, setUnreadMessages] = useState(0);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [openingAdminChat, setOpeningAdminChat] = useState(false);
+  const openingAdminChatLoader = useDelayedLoader(openingAdminChat);
   const searchInputRef = useRef(null);
   const [search, setSearch] = useState('');
   const [openOnly, setOpenOnly] = useState(false);
@@ -4913,6 +5088,22 @@ function App() {
   const [ownerSalons, setOwnerSalons] = useState([]);
   const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
   const [salonOpenUpdates, setSalonOpenUpdates] = useState({});
+
+  useEffect(() => {
+    if (!getConversationIdFromLocation()) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete('conversationId');
+    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+  }, []);
+
+  useEffect(() => {
+    if (!sessionReady || !pendingMessageConversationRef.current) return;
+    if (!user) {
+      setAuthOpen(true);
+      return;
+    }
+    pendingMessageConversationRef.current = '';
+  }, [sessionReady, user]);
   const [ownerSalonsLoaded, setOwnerSalonsLoaded] = useState(false);
   const [ownerSalonId, setOwnerSalonId] = useState('');
   const [ownerHasFutureBookings, setOwnerHasFutureBookings] = useState(false);
@@ -5067,6 +5258,17 @@ function App() {
     }
   }, [user?.id, user?.isActive, isOnline, usingOfflineSession]);
 
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return undefined;
+    const handleServiceWorkerMessage = (event) => {
+      if (event.data?.type === 'salonflow:refresh-navigation-badges') {
+        refreshNavigationBadges();
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleServiceWorkerMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', handleServiceWorkerMessage);
+  }, [refreshNavigationBadges]);
+
   const pendingUpiBookingIds = bookings
     .filter((booking) =>
       booking.paymentMethod === 'upi_manual' &&
@@ -5197,13 +5399,18 @@ function App() {
   }, [page, salonSearchOpen]);
 
   const startAdminConversation = async () => {
-    const result = await api('/api/messages/admin', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    });
-    setActiveConversationId(result.conversationId);
-    setPage('messages');
-    return result;
+    setOpeningAdminChat(true);
+    try {
+      const result = await api('/api/messages/admin', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setActiveConversationId(result.conversationId);
+      setPage('messages');
+      return result;
+    } finally {
+      setOpeningAdminChat(false);
+    }
   };
 
   const openAdminContact = () => {
@@ -5231,7 +5438,12 @@ function App() {
       console.error('Could not save the signed-in account for offline use.', storageError);
       setError('You are signed in, but this browser could not save your account for offline use.');
     });
-    setPage('home');
+    const pendingConversationId = pendingMessageConversationRef.current;
+    if (pendingConversationId) {
+      setActiveConversationId(pendingConversationId);
+      pendingMessageConversationRef.current = '';
+    }
+    setPage(pendingConversationId ? 'messages' : 'home');
     notify(`Welcome, ${nextUser.name}.`);
     if (pendingAdminChatRef.current) {
       pendingAdminChatRef.current = false;
@@ -6306,6 +6518,8 @@ function App() {
             initialConversationId={activeConversationId}
             onConversationChange={setActiveConversationId}
             onOpenAdminChat={startAdminConversation}
+            openingAdminChat={openingAdminChat}
+            openingAdminChatLoader={openingAdminChatLoader}
             ownerSalons={ownerSalons}
             onOwnerBlock={setCustomerBlocked}
             onAdminBlock={setAccountBlocked}
@@ -6326,6 +6540,8 @@ function App() {
             onOpenAdminChat={() => startAdminConversation().catch((requestError) => setError(requestError.message))}
             onOpenNotifications={() => openProtectedPage('notifications')}
             onSignOut={signOut}
+            openingAdminChat={openingAdminChat}
+            openingAdminChatLoader={openingAdminChatLoader}
           />
         ) : page === 'orders' && user ? (
           <OrdersHistoryPage key={`${user.id}-${user.role}`} user={user} serverClockOffsetMs={serverClockOffsetMs} onClockSync={setServerClockOffsetMs} onBack={openHome} onCancelBooking={cancelBooking} usingOfflineSession={usingOfflineSession} />
@@ -6697,9 +6913,10 @@ function App() {
         <InstallAppButton />
         <div className="footer-actions">
           <ShareAppButton />
-          <button className="footer-contact" type="button" onClick={openAdminContact}>
+          <button className="footer-contact" type="button" onClick={openAdminContact} disabled={openingAdminChat} aria-busy={openingAdminChat}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5" /><path d="m5 7 7 5.5L19 7" /></svg>
-            <span>Contact admin</span>
+            {openingAdminChat && openingAdminChatLoader && <span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />}
+            <span>{openingAdminChat ? 'Opening chat…' : 'Contact admin'}</span>
           </button>
           <span className="footer-copyright">© {new Date().getFullYear()} SalonFlow</span>
         </div>

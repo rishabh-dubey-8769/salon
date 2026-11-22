@@ -682,6 +682,16 @@ a { color: inherit; text-decoration: none; }
 .admin-notification-broadcast-heading h3 { margin: 0 0 2px; font: 750 .9rem/1.3 Manrope, sans-serif; }
 .admin-notification-broadcast-heading p { margin: 0; font-size: .67rem; line-height: 1.35; }
 .admin-notification-broadcast-heading .button { width: 100%; min-height: 36px; padding: 6px 8px; font-size: .72rem; line-height: 1.25; white-space: normal; }
+.admin-notification-history { display: grid; gap: 5px; min-width: 0; margin-top: 2px; }
+.admin-notification-history-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; color: #5e5260; font-size: .68rem; }
+.admin-notification-history-heading span { color: #8d8290; font-size: .6rem; }
+.admin-notification-history ol { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.admin-notification-history li { min-width: 0; display: grid; grid-template-columns: 66px minmax(0, 1fr) auto; align-items: center; gap: 6px; padding: 5px 6px; border-radius: 7px; background: #faf6f9; }
+.admin-notification-history-audience { overflow: hidden; color: #786b79; font-size: .6rem; text-overflow: ellipsis; white-space: nowrap; }
+.admin-notification-history-message { min-width: 0; overflow: hidden; color: #403743; font-size: .66rem; text-overflow: ellipsis; white-space: nowrap; }
+.admin-notification-history time { color: #8d8290; font-size: .58rem; white-space: nowrap; }
+.admin-notification-history-loading { display: flex; align-items: center; gap: 7px; margin: 0; color: #8d8290; font-size: .66rem; }
+.admin-notification-history-warning { margin: 0; color: #8a5b32; font-size: .66rem; line-height: 1.4; }
 .admin-announcement-card { display: flex; justify-content: space-between; gap: 16px; padding: 15px; border: 1px solid #eee5de; border-radius: 13px; background: #fffefa; }
 .admin-announcement-card-copy { min-width: 0; }
 .admin-announcement-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; color: #81776f; font-size: .72rem; }
@@ -2598,6 +2608,9 @@ html[data-theme="night"] .salon-owner-account-details strong,
 html[data-theme="night"] .profile-details-heading h2 { color: var(--ink); }
 html[data-theme="night"] .notification-card.unread { border-color: #69485e; background: #302431; }
 html[data-theme="night"] .notification-card p { color: #c1b4c5; }
+html[data-theme="night"] .admin-notification-history-heading,
+html[data-theme="night"] .admin-notification-history-message { color: #e2d6e4; }
+html[data-theme="night"] .admin-notification-history li { background: #2b2530; }
 html[data-theme="night"] .auth-dialog,
 html[data-theme="night"] .upi-dialog,
 html[data-theme="night"] .rejection-feedback-card,
