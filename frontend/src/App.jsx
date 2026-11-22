@@ -3352,6 +3352,7 @@ function MessagesPage({
   const selectedRecipientRef = useRef(selectedRecipient);
   const activeConversationRef = useRef(activeConversation);
   const chatHistoryRef = useRef(null);
+  const messageMenuRef = useRef(null);
   const messageElementsRef = useRef(new Map());
   const swipeStartRef = useRef(null);
   const pendingJumpMessageIdRef = useRef('');
@@ -3562,10 +3563,12 @@ function MessagesPage({
     }
 
     const historyBounds = chatHistoryRef.current?.getBoundingClientRect();
-    const buttonBounds = event.currentTarget.getBoundingClientRect();
-    const availableBelow = historyBounds ? historyBounds.bottom - buttonBounds.bottom : 0;
-    const availableAbove = historyBounds ? buttonBounds.top - historyBounds.top : 0;
-    setMessageMenuOpensUp(availableBelow < 90 && availableAbove > availableBelow);
+    const bubbleBounds = event.currentTarget.closest('.chat-message-bubble')?.getBoundingClientRect();
+    const menuAnchor = bubbleBounds || event.currentTarget.getBoundingClientRect();
+    const availableBelow = historyBounds ? historyBounds.bottom - menuAnchor.bottom : 0;
+    const availableAbove = historyBounds ? menuAnchor.top - historyBounds.top : 0;
+    const menuHeight = message.senderId === user.id ? 90 : 52;
+    setMessageMenuOpensUp(availableBelow < menuHeight && availableAbove > availableBelow);
     setMessageMenuId(message.id);
   };
 
@@ -3795,6 +3798,30 @@ function MessagesPage({
       setShowScrollToLatest(true);
     }
   }, [activeConversation?.messages, conversationId]);
+
+  useLayoutEffect(() => {
+    if (!messageMenuId) return undefined;
+    const positionMenu = () => {
+      const menu = messageMenuRef.current;
+      const bubble = menu?.closest('.chat-message-bubble');
+      const history = chatHistoryRef.current;
+      if (!menu || !bubble || !history) return;
+
+      const menuBounds = menu.getBoundingClientRect();
+      const bubbleBounds = bubble.getBoundingClientRect();
+      const historyBounds = history.getBoundingClientRect();
+      const minLeft = historyBounds.left + 8;
+      const maxLeft = Math.max(minLeft, historyBounds.right - menuBounds.width - 8);
+      const desiredLeft = bubbleBounds.right - menuBounds.width;
+      const left = Math.min(Math.max(desiredLeft, minLeft), maxLeft);
+      menu.style.left = `${left - bubbleBounds.left}px`;
+      menu.style.right = 'auto';
+    };
+
+    positionMenu();
+    window.addEventListener('resize', positionMenu);
+    return () => window.removeEventListener('resize', positionMenu);
+  }, [messageMenuId, messageMenuOpensUp]);
 
   useEffect(() => {
     if (user.isActive !== false) return;
@@ -4285,7 +4312,7 @@ function MessagesPage({
                       >
                         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
                       </button>
-                      {messageMenuId === message.id && <div className={`chat-message-menu${messageMenuOpensUp ? ' opens-up' : ''}`} role="menu">
+                      {messageMenuId === message.id && <div ref={messageMenuRef} className={`chat-message-menu${messageMenuOpensUp ? ' opens-up' : ''}`} role="menu">
                         <button type="button" role="menuitem" onClick={() => chooseReplyTarget(message)}>Reply</button>
                         {message.senderId === user.id && <button
                             type="button"
