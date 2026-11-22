@@ -6,6 +6,7 @@ const User = require('../models/user');
 const { createOrder, fetchPayment, verifyCheckoutSignature } = require('../utils/payment');
 const { queueForSalon, refreshWaitEstimates } = require('../utils/queue');
 const {
+  formatDateInTimeZone,
   isAppointmentDateAvailable,
   isValidAppointmentDate,
   isValidTimeZone,
@@ -531,6 +532,13 @@ const getSalonQueue = async (req, res, next) => {
       .sort({ createdAt: -1 })
       .limit(100)
       .lean();
+    const today = formatDateInTimeZone(new Date(), Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+    const hasFutureBookings = Boolean(await Booking.exists({
+      salonId: salon._id,
+      appointmentDate: { $gt: today },
+      status: { $in: ['waiting', 'in_service'] },
+      paymentStatus: 'paid',
+    }));
     const blockedCustomerIds = new Set(salon.blockedCustomerIds.map((id) => id.toString()));
     const blockedCustomers = await User.find({ _id: { $in: [...blockedCustomerIds] }, role: 'user' })
       .select('name email')
@@ -539,6 +547,7 @@ const getSalonQueue = async (req, res, next) => {
       success: true,
       salon,
       serverTime: new Date().toISOString(),
+      hasFutureBookings,
       blockedCustomers: blockedCustomers.map((customer) => ({
         ...customer,
         id: customer._id.toString(),
@@ -550,6 +559,53 @@ const getSalonQueue = async (req, res, next) => {
       bookings: bookings.map((booking) => ({
         ...redactBookingContactFields(booking, req.user.role),
         customerBlocked: blockedCustomerIds.has(booking.userId?._id?.toString()),
+      })),
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const getSalonCalendar = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.salonId)) {
+      return res.status(400).json({ success: false, message: 'Invalid salon id.' });
+    }
+    const month = typeof req.query.month === 'string' ? req.query.month : '';
+    const match = /^(\d{4})-(\d{2})$/.exec(month);
+    if (!match || Number(match[2]) < 1 || Number(match[2]) > 12) {
+      return res.status(400).json({ success: false, message: 'Month must be a valid YYYY-MM value.' });
+    }
+    const salon = await Salon.findOne({ _id: req.params.salonId, ownerId: req.user.id }).select('_id').lean();
+    if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
+
+    const year = Number(match[1]);
+    const monthNumber = Number(match[2]);
+    const fromDate = `${match[1]}-${match[2]}-01`;
+    const nextMonth = new Date(Date.UTC(year, monthNumber, 1));
+    const toDate = `${nextMonth.getUTCFullYear()}-${String(nextMonth.getUTCMonth() + 1).padStart(2, '0')}-01`;
+    const bookings = await Booking.find({
+      salonId: salon._id,
+      appointmentDate: { $gte: fromDate, $lt: toDate },
+      status: { $in: ['waiting', 'in_service'] },
+      paymentStatus: 'paid',
+    })
+      .populate('userId', 'name')
+      .sort({ appointmentDate: 1, queueSequence: 1, createdAt: 1 })
+      .select('appointmentDate queueSequence createdAt services status')
+      .lean();
+
+    return res.json({
+      success: true,
+      month,
+      bookings: bookings.map((booking) => ({
+        id: booking._id.toString(),
+        appointmentDate: booking.appointmentDate,
+        queueSequence: booking.queueSequence,
+        createdAt: booking.createdAt,
+        services: booking.services,
+        status: booking.status,
+        customerName: booking.userId?.name || 'Customer',
       })),
     });
   } catch (error) {
@@ -812,6 +868,7 @@ module.exports = {
   getUserBookings,
   getBookingHistory,
   getSalonQueue,
+  getSalonCalendar,
   updateQueueBooking,
   retryBookingRejectionEmail,
   getRejectionFeedbackDetails,

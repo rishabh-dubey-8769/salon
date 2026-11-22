@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const Salon = require('../models/salon');
+const PushSubscription = require('../models/pushSubscription');
 const { ensureNotificationIndexes } = require('../utils/notificationIndexes');
 const { pruneAllNotificationHistories } = require('../utils/notificationRetention');
 const backfillAccountUids = require('../utils/backfillAccountUids');
@@ -61,6 +62,7 @@ const connectDB = async () => {
 
   await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
   await ensureNotificationIndexes();
+  await PushSubscription.createIndexes();
   await backfillAccountUids();
   await pruneAllNotificationHistories();
 

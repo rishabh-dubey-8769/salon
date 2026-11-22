@@ -1,4 +1,13 @@
 const mongoose = require('mongoose');
+const { sendPushToUsers } = require('../utils/webPush');
+
+const notifyDevices = (notifications) => {
+  setImmediate(() => {
+    sendPushToUsers(notifications).catch((error) => {
+      console.error('Could not send device notification:', error.message);
+    });
+  });
+};
 
 const notificationServiceSchema = new mongoose.Schema(
   {
@@ -75,6 +84,34 @@ notificationSchema.set('toJSON', {
     delete value._id;
     return value;
   },
+});
+
+notificationSchema.post('save', function sendDeviceNotification(notification) {
+  notifyDevices([notification]);
+});
+
+notificationSchema.post('insertMany', function sendDeviceNotifications(notifications) {
+  notifyDevices(notifications);
+});
+
+notificationSchema.post('updateOne', function sendUpdatedDeviceNotification(result) {
+  const update = this.getUpdate() || {};
+  const inserted = result?.upsertedCount > 0;
+  const insertedFields = update.$setOnInsert || {};
+  const changedFields = update.$set || {};
+  const notification = inserted
+    ? { ...insertedFields, ...changedFields }
+    : changedFields.type && changedFields.title && changedFields.message
+      ? changedFields
+      : null;
+  if (!notification) return;
+  const userId = notification.userId || this.getFilter()?.userId;
+  notifyDevices([{
+    ...notification,
+    id: notification.id || result?.upsertedId,
+    bookingId: notification.bookingId || this.getFilter()?.bookingId,
+    userId,
+  }]);
 });
 
 module.exports = mongoose.models.Notification || mongoose.model('Notification', notificationSchema);
