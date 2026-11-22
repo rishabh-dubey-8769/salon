@@ -12,6 +12,7 @@ const {
   listRecipients,
   startConversation,
   sendConversationMessage,
+  deleteConversationMessage,
 } = require('../controllers/messageController');
 
 const createResponse = () => ({
@@ -48,6 +49,77 @@ test('conversation reads are restricted to its participants', async () => {
   }
 });
 
+test('message deletion is sender-only and clears stored quote snapshots', async () => {
+  const originals = {
+    updateOne: Conversation.updateOne,
+    findOne: Conversation.findOne,
+    userFindById: User.findById,
+  };
+  const participantId = new mongoose.Types.ObjectId();
+  const counterpartId = new mongoose.Types.ObjectId();
+  const conversationId = new mongoose.Types.ObjectId();
+  const messageId = new mongoose.Types.ObjectId();
+  let deletionFilter;
+  let deletionPipeline;
+  Conversation.findOne = async () => ({
+    participantIds: [participantId, counterpartId],
+    messages: [{ _id: messageId, senderId: participantId }],
+  });
+  User.findById = () => ({ select: async () => ({ role: 'owner' }) });
+  let deletionCount = 0;
+  Conversation.updateOne = async (filter, pipeline) => {
+    deletionCount += 1;
+    deletionFilter = filter;
+    deletionPipeline = pipeline;
+    return { matchedCount: 1 };
+  };
+
+  try {
+    const response = createResponse();
+    await deleteConversationMessage({
+      params: { id: conversationId.toString(), messageId: messageId.toString() },
+      user: { _id: participantId },
+    }, response, (error) => { throw error; });
+
+    assert.equal(response.body.success, true);
+    assert.deepEqual(deletionFilter, {
+      _id: conversationId,
+      participantIds: participantId,
+      messages: { $elemMatch: { _id: messageId, senderId: participantId } },
+    });
+    assert.equal(deletionPipeline[0].$set.messages.$filter.cond.$ne[1].toString(), messageId.toString());
+    const replyCleanup = deletionPipeline[1].$set.messages.$map.in.$cond;
+    assert.equal(replyCleanup[0].$eq[1].toString(), messageId.toString());
+    assert.equal(replyCleanup[1].$mergeObjects[1].replyTo, null);
+
+    Conversation.findOne = async () => ({
+      participantIds: [participantId, counterpartId],
+      messages: [{ _id: messageId, senderId: counterpartId }],
+    });
+    const receivedMessageResponse = createResponse();
+    await deleteConversationMessage({
+      params: { id: conversationId.toString(), messageId: messageId.toString() },
+      user: { _id: participantId },
+    }, receivedMessageResponse, (error) => { throw error; });
+    assert.equal(receivedMessageResponse.statusCode, 403);
+    assert.match(receivedMessageResponse.body.message, /only delete messages you sent/i);
+    assert.equal(deletionCount, 1);
+
+    Conversation.findOne = async () => null;
+    const missingResponse = createResponse();
+    await deleteConversationMessage({
+      params: { id: conversationId.toString(), messageId: messageId.toString() },
+      user: { _id: participantId },
+    }, missingResponse, (error) => { throw error; });
+    assert.equal(missingResponse.statusCode, 404);
+    assert.equal(missingResponse.body.message, 'Message not found.');
+  } finally {
+    Conversation.updateOne = originals.updateOne;
+    Conversation.findOne = originals.findOne;
+    User.findById = originals.userFindById;
+  }
+});
+
 test('conversation reads return reply snapshots for quote navigation', async () => {
   const originals = {
     findOne: Conversation.findOne,
@@ -60,6 +132,9 @@ test('conversation reads return reply snapshots for quote navigation', async () 
   const conversationId = new mongoose.Types.ObjectId();
   const messageId = new mongoose.Types.ObjectId();
   const sourceMessageId = new mongoose.Types.ObjectId();
+  const deliveredAt = new Date('2026-01-02T03:04:06.000Z');
+  const readAt = new Date('2026-01-02T03:04:07.000Z');
+  let readUpdate;
   const conversation = {
     _id: conversationId,
     participantIds: [viewerId, counterpartId],
@@ -83,7 +158,8 @@ test('conversation reads return reply snapshots for quote navigation', async () 
         createdAt: new Date('2026-01-02T03:04:05.000Z'),
       },
       createdAt: new Date(),
-      readAt: null,
+      deliveredAt,
+      readAt,
     }],
   };
   let findCount = 0;
@@ -92,7 +168,10 @@ test('conversation reads return reply snapshots for quote navigation', async () 
     if (findCount === 1) return Promise.resolve(conversation);
     return { populate: () => ({ lean: async () => populatedConversation }) };
   };
-  Conversation.updateOne = async () => ({ acknowledged: true });
+  Conversation.updateOne = async (...args) => {
+    readUpdate = args;
+    return { acknowledged: true };
+  };
   User.findById = () => ({ select: async () => ({ role: 'owner' }) });
   Salon.find = () => ({ select() { return this; }, lean: async () => [] });
 
@@ -109,6 +188,13 @@ test('conversation reads return reply snapshots for quote navigation', async () 
       text: 'The original message.',
       createdAt: new Date('2026-01-02T03:04:05.000Z'),
     });
+    assert.equal(response.body.conversation.messages[0].deliveredAt, deliveredAt);
+    assert.equal(response.body.conversation.messages[0].readAt, readAt);
+    assert.deepEqual(Object.keys(readUpdate[1].$set).sort(), [
+      'messages.$[delivered].deliveredAt',
+      'messages.$[read].readAt',
+    ]);
+    assert.equal(readUpdate[2].arrayFilters.length, 2);
   } finally {
     Conversation.findOne = originals.findOne;
     Conversation.updateOne = originals.updateOne;
@@ -284,6 +370,69 @@ test('message inbox returns conversations in ten-item pages', async () => {
   } finally {
     Conversation.find = originalFind;
     Conversation.countDocuments = originalCountDocuments;
+  }
+});
+
+test('message inbox marks messages delivered to the recipient device', async () => {
+  const originals = {
+    conversationFind: Conversation.find,
+    conversationCountDocuments: Conversation.countDocuments,
+    conversationUpdateMany: Conversation.updateMany,
+    salonFind: Salon.find,
+  };
+  const recipientId = new mongoose.Types.ObjectId();
+  const senderId = new mongoose.Types.ObjectId();
+  const conversationId = new mongoose.Types.ObjectId();
+  let deliveryUpdate;
+  Conversation.countDocuments = async () => 1;
+  Conversation.find = () => ({
+    populate() { return this; },
+    sort() { return this; },
+    skip() { return this; },
+    limit() { return this; },
+    lean: async () => [{
+      _id: conversationId,
+      participantIds: [
+        { _id: recipientId, role: 'user' },
+        { _id: senderId, role: 'owner', name: 'Salon owner' },
+      ],
+      messages: [{
+        _id: new mongoose.Types.ObjectId(),
+        senderId,
+        recipientId,
+        text: 'Hello',
+        createdAt: new Date(),
+        deliveredAt: null,
+        readAt: null,
+      }],
+    }],
+  });
+  Conversation.updateMany = async (...args) => {
+    deliveryUpdate = args;
+    return { acknowledged: true };
+  };
+  Salon.find = () => ({ select() { return this; }, lean: async () => [] });
+
+  try {
+    const response = createResponse();
+    await getInbox({
+      user: { _id: recipientId, role: 'user', isActive: true },
+      query: {},
+    }, response, (error) => { throw error; });
+
+    assert.deepEqual(deliveryUpdate[0]._id.$in, [conversationId]);
+    assert.equal(deliveryUpdate[0].participantIds, recipientId);
+    assert.deepEqual(Object.keys(deliveryUpdate[1].$set), ['messages.$[message].deliveredAt']);
+    assert.ok(deliveryUpdate[1].$set['messages.$[message].deliveredAt'] instanceof Date);
+    assert.deepEqual(deliveryUpdate[2].arrayFilters, [{
+      'message.recipientId': recipientId,
+      'message.deliveredAt': null,
+    }]);
+  } finally {
+    Conversation.find = originals.conversationFind;
+    Conversation.countDocuments = originals.conversationCountDocuments;
+    Conversation.updateMany = originals.conversationUpdateMany;
+    Salon.find = originals.salonFind;
   }
 });
 

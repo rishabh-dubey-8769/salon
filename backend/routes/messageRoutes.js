@@ -7,6 +7,7 @@ const {
   getUnreadMessages,
   getConversation,
   sendConversationMessage,
+  deleteConversationMessage,
   listRecipients,
 } = require('../controllers/messageController');
 const { protect, requireRole } = require('../middleware/authMiddleware');
@@ -32,6 +33,7 @@ router.get('/', getInbox);
 router.post('/admin', requireRole('user', 'owner'), messageLimiter, startAdminConversation);
 router.post('/start', messageLimiter, startConversation);
 router.get('/:id', getConversation);
+router.delete('/:id/:messageId', messageLimiter, deleteConversationMessage);
 router.post('/:id', messageLimiter, sendConversationMessage);
 
 module.exports = router;

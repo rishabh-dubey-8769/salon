@@ -7,6 +7,8 @@ const adminBroadcastHistoryEntrySchema = new mongoose.Schema(
     message: { type: String, required: true, trim: true, maxlength: 2000 },
     sentAt: { type: Date, required: true, default: Date.now },
     recipientCount: { type: Number, required: true, min: 0 },
+    customerCount: { type: Number, min: 0 },
+    salonOwnerCount: { type: Number, min: 0 },
   },
   { versionKey: false }
 );

@@ -300,6 +300,8 @@ test('admin broadcasts create unread notifications only for the selected roles',
     assert.equal(response.body.recentBroadcasts.length, 1);
     assert.equal(response.body.recentBroadcasts[0].message, 'Service update');
     assert.equal(historySliceLimits[0], 5);
+    assert.equal(response.body.recentBroadcasts[0].customerCount, 2);
+    assert.equal(response.body.recentBroadcasts[0].salonOwnerCount, 0);
 
     const invalidResponse = {
       status(code) {

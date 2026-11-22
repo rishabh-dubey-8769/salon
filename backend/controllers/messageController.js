@@ -37,6 +37,7 @@ const presentSentMessage = (message, senderId, recipientId) => ({
   ...(message.clientMessageId ? { clientMessageId: message.clientMessageId } : {}),
   replyTo: presentReplyTo(message.replyTo),
   createdAt: message.createdAt,
+  deliveredAt: message.deliveredAt || null,
   readAt: message.readAt || null,
 });
 
@@ -244,6 +245,7 @@ const presentConversation = (conversation, userId, viewerRole) => {
     text: message.text,
     replyTo: presentReplyTo(message.replyTo),
     createdAt: message.createdAt,
+    deliveredAt: message.deliveredAt,
     readAt: message.readAt,
   }));
   return {
@@ -505,6 +507,22 @@ const getInbox = async (req, res, next) => {
           : null;
       })
     );
+    const undeliveredConversationIds = conversations
+      .filter((conversation) => conversation.messages.some((message) =>
+        message.recipientId.toString() === req.user._id.toString() && !message.deliveredAt
+      ))
+      .map((conversation) => conversation._id);
+    if (undeliveredConversationIds.length) {
+      await Conversation.updateMany(
+        {
+          _id: { $in: undeliveredConversationIds },
+          participantIds: req.user._id,
+          messages: { $elemMatch: { recipientId: req.user._id, deliveredAt: null } },
+        },
+        { $set: { 'messages.$[message].deliveredAt': new Date() } },
+        { arrayFilters: [{ 'message.recipientId': req.user._id, 'message.deliveredAt': null }] }
+      );
+    }
     return res.json({
       success: true,
       conversations: conversations.map((conversation) => presentConversation(conversation, req.user._id, req.user.role)),
@@ -544,10 +562,17 @@ const getConversation = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Conversation not found.' });
     }
 
+    const readAt = new Date();
     await Conversation.updateOne(filter, {
-      $set: { 'messages.$[message].readAt': new Date() },
+      $set: {
+        'messages.$[delivered].deliveredAt': readAt,
+        'messages.$[read].readAt': readAt,
+      },
     }, {
-      arrayFilters: [{ 'message.recipientId': req.user._id, 'message.readAt': null }],
+      arrayFilters: [
+        { 'delivered.recipientId': req.user._id, 'delivered.deliveredAt': null },
+        { 'read.recipientId': req.user._id, 'read.readAt': null },
+      ],
     });
     const updated = await Conversation.findOne(filter).populate('participantIds', participantFields).lean();
     if (!updated) return res.status(404).json({ success: false, message: 'Conversation not found.' });
@@ -663,6 +688,99 @@ const sendConversationMessage = async (req, res, next) => {
   }
 };
 
+const deleteConversationMessage = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id) || !mongoose.isValidObjectId(req.params.messageId)) {
+      return res.status(400).json({ success: false, message: 'Invalid conversation or message.' });
+    }
+
+    const conversationId = new mongoose.Types.ObjectId(req.params.id);
+    const messageId = new mongoose.Types.ObjectId(req.params.messageId);
+    const conversation = await Conversation.findOne({
+      _id: conversationId,
+      participantIds: req.user._id,
+    });
+    if (!conversation) return res.status(404).json({ success: false, message: 'Message not found.' });
+    const message = conversation.messages.find((item) => item._id.equals(messageId));
+    if (!message) return res.status(404).json({ success: false, message: 'Message not found.' });
+    if (!message.senderId.equals(req.user._id)) {
+      return res.status(403).json({ success: false, message: 'You can only delete messages you sent.' });
+    }
+    const counterpartId = conversation.participantIds.find((participantId) => !participantId.equals(req.user._id));
+    const counterpart = await User.findById(counterpartId).select('role');
+    if (!counterpart || (req.user.isActive === false && counterpart.role !== 'admin')) {
+      return res.status(404).json({ success: false, message: 'Message not found.' });
+    }
+
+    const result = await Conversation.updateOne(
+      {
+        _id: conversationId,
+        participantIds: req.user._id,
+        messages: { $elemMatch: { _id: messageId, senderId: req.user._id } },
+      },
+      [
+        {
+          $set: {
+            messages: {
+              $filter: {
+                input: '$messages',
+                as: 'message',
+                cond: { $ne: ['$$message._id', messageId] },
+              },
+            },
+          },
+        },
+        {
+          $set: {
+            messages: {
+              $map: {
+                input: '$messages',
+                as: 'message',
+                in: {
+                  $cond: [
+                    { $eq: ['$$message.replyTo.messageId', messageId] },
+                    { $mergeObjects: ['$$message', { replyTo: null }] },
+                    '$$message',
+                  ],
+                },
+              },
+            },
+          },
+        },
+        {
+          $set: {
+            lastMessage: {
+              $ifNull: [
+                { $let: { vars: { latest: { $arrayElemAt: ['$messages', -1] } }, in: '$$latest.text' } },
+                '',
+              ],
+            },
+            lastMessageAt: {
+              $let: {
+                vars: { latest: { $arrayElemAt: ['$messages', -1] } },
+                in: { $ifNull: ['$$latest.createdAt', null] },
+              },
+            },
+            lastMessageSenderId: {
+              $let: {
+                vars: { latest: { $arrayElemAt: ['$messages', -1] } },
+                in: { $ifNull: ['$$latest.senderId', null] },
+              },
+            },
+          },
+        },
+      ]
+    );
+
+    if (!result.matchedCount) {
+      return res.status(404).json({ success: false, message: 'Message not found.' });
+    }
+    return res.json({ success: true, message: 'Message deleted.' });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 module.exports = {
   messageSalonOwner,
   messageBookingCustomer,
@@ -672,5 +790,6 @@ module.exports = {
   getUnreadMessages,
   getConversation,
   sendConversationMessage,
+  deleteConversationMessage,
   listRecipients,
 };

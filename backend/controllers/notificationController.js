@@ -206,6 +206,8 @@ const sendAdminBroadcastNotification = async (req, res, next) => {
     }
 
     const recipients = await User.find({ role: { $in: roles } }).select('_id role').lean();
+    const customerCount = recipients.filter((recipient) => recipient.role === 'user').length;
+    const salonOwnerCount = recipients.filter((recipient) => recipient.role === 'owner').length;
     const expiresAt = new Date(Date.now() + NOTIFICATION_RETENTION_DAYS * 24 * 60 * 60 * 1000);
     for (let offset = 0; offset < recipients.length; offset += 500) {
       const batch = recipients.slice(offset, offset + 500).map(({ _id }) => ({
@@ -233,6 +235,8 @@ const sendAdminBroadcastNotification = async (req, res, next) => {
               message,
               sentAt: new Date(),
               recipientCount: recipients.length,
+              customerCount,
+              salonOwnerCount,
             }],
             $sort: { sentAt: -1, _id: -1 },
             $slice: ADMIN_BROADCAST_HISTORY_LIMIT,
@@ -254,6 +258,8 @@ const sendAdminBroadcastNotification = async (req, res, next) => {
         message: broadcast.message,
         sentAt: broadcast.sentAt,
         recipientCount: broadcast.recipientCount,
+        customerCount: broadcast.customerCount,
+        salonOwnerCount: broadcast.salonOwnerCount,
       }));
     return res.status(201).json({
       success: true,
@@ -284,6 +290,8 @@ const getRecentAdminBroadcasts = async (req, res, next) => {
         message: broadcast.message,
         sentAt: broadcast.sentAt,
         recipientCount: broadcast.recipientCount,
+        customerCount: broadcast.customerCount,
+        salonOwnerCount: broadcast.salonOwnerCount,
       }));
     return res.json({ success: true, broadcasts });
   } catch (error) {

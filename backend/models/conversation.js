@@ -18,6 +18,7 @@ const messageSchema = new mongoose.Schema(
     clientMessageId: { type: String, maxlength: 80 },
     replyTo: { type: replyReferenceSchema, default: null },
     createdAt: { type: Date, required: true, default: Date.now },
+    deliveredAt: { type: Date, default: null },
     readAt: { type: Date, default: null },
   },
   { versionKey: false }
