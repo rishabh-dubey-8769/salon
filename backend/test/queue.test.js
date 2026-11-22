@@ -23,6 +23,7 @@ const { createUpiPaymentDetails, getUpiAdvanceAmount } = require('../utils/upiPa
 const {
   cancelMyBooking,
   getBookingHistory,
+  getSalonCalendar,
   submitRejectionFeedback,
   updateQueueBooking,
 } = require('../controllers/bookingController');
@@ -339,6 +340,53 @@ test('owner booking history applies salon ownership and selected status filters'
     Booking.find = originalBookingFind;
     Booking.countDocuments = originalCountDocuments;
     require('../models/salon').find = originalSalonFind;
+  }
+});
+
+test('owner calendar returns only paid confirmed bookings for the requested salon and month', async () => {
+  const originalBookingFind = Booking.find;
+  const originalSalonFindOne = Salon.findOne;
+  let capturedQuery;
+  let capturedSalonQuery;
+  Booking.find = (query) => {
+    capturedQuery = query;
+    return {
+      populate() { return this; },
+      sort() { return this; },
+      select() { return this; },
+      lean: async () => [],
+    };
+  };
+  Salon.findOne = (query) => {
+    capturedSalonQuery = query;
+    return {
+      select() { return this; },
+      lean: async () => ({ _id: '507f1f77bcf86cd799439011' }),
+    };
+  };
+  const response = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; },
+  };
+  try {
+    await getSalonCalendar({
+      params: { salonId: '507f1f77bcf86cd799439011' },
+      user: { id: 'owner-id' },
+      query: { month: '2028-02' },
+    }, response, (error) => { throw error; });
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(capturedSalonQuery, { _id: '507f1f77bcf86cd799439011', ownerId: 'owner-id' });
+    assert.deepEqual(capturedQuery, {
+      salonId: '507f1f77bcf86cd799439011',
+      appointmentDate: { $gte: '2028-02-01', $lt: '2028-03-01' },
+      status: { $in: ['waiting', 'in_service'] },
+      paymentStatus: 'paid',
+    });
+    assert.deepEqual(response.body.bookings, []);
+  } finally {
+    Booking.find = originalBookingFind;
+    Salon.findOne = originalSalonFindOne;
   }
 });
 

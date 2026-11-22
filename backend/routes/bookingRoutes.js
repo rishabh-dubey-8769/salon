@@ -6,6 +6,7 @@ const {
   getUserBookings,
   getBookingHistory,
   getSalonQueue,
+  getSalonCalendar,
   updateQueueBooking,
   retryBookingRejectionEmail,
   getRejectionFeedbackDetails,
@@ -69,6 +70,7 @@ router.get('/owner/report.csv', requireRole('owner'), async (req, res, next) => 
   }
 });
 router.get('/owner/:salonId/queue', requireRole('owner'), getSalonQueue);
+router.get('/owner/:salonId/calendar', requireRole('owner'), getSalonCalendar);
 router.post('/:id/verify-payment', verifyBookingPayment);
 router.post('/:id/cancel', cancelMyBooking);
 router.post('/:id/message', messageLimiter, messageBookingCustomer);
