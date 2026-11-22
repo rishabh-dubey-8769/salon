@@ -458,8 +458,9 @@ function useOnlineStatus() {
   return isOnline;
 }
 
-const updateOfflineMessage = async (userId, queuedMessage, sentMessage, syncError = '') => {
-  const conversationKey = `messages:conversation:${userId}:${queuedMessage.conversationId}`;
+const updateOfflineMessage = async (userId, queuedMessage, sentMessage, syncError = '', serverConversationId = '') => {
+  const conversationId = serverConversationId || queuedMessage.conversationId || queuedMessage.localConversationId;
+  const conversationKey = `messages:conversation:${userId}:${conversationId}`;
   const savedConversation = await getOfflineRecord(conversationKey);
   const conversation = savedConversation || queuedMessage.conversationSnapshot;
   if (conversation && Array.isArray(conversation.messages)) {
@@ -477,6 +478,7 @@ const updateOfflineMessage = async (userId, queuedMessage, sentMessage, syncErro
     }
     await putOfflineRecord(conversationKey, userId, {
       ...conversation,
+      id: conversationId,
       messages: messages.slice(-10),
       lastMessage: syncError ? queuedMessage.text : sentMessage?.text || conversation.lastMessage,
       lastMessageAt: syncError ? queuedMessage.message?.createdAt || conversation.lastMessageAt : sentMessage?.createdAt || conversation.lastMessageAt,
@@ -485,22 +487,24 @@ const updateOfflineMessage = async (userId, queuedMessage, sentMessage, syncErro
     });
   }
 
-  const inboxKey = `messages:inbox:${userId}`;
-  const savedInbox = await getOfflineRecord(inboxKey);
-  if (savedInbox && Array.isArray(savedInbox.conversations)) {
-    const conversations = savedInbox.conversations.map((item) => item.id === queuedMessage.conversationId
-      ? {
-        ...item,
-        ...(!syncError && sentMessage ? {
-          lastMessage: sentMessage.text,
-          lastMessageAt: sentMessage.createdAt,
-          lastMessageSenderId: sentMessage.senderId,
-        } : {}),
-      }
-      : item).sort((first, second) =>
-      new Date(second.lastMessageAt || 0).getTime() - new Date(first.lastMessageAt || 0).getTime()
-    );
-    await putOfflineRecord(inboxKey, userId, { ...savedInbox, conversations, cachedAt: Date.now() });
+  if (queuedMessage.conversationId || serverConversationId) {
+    const inboxKey = `messages:inbox:${userId}`;
+    const savedInbox = await getOfflineRecord(inboxKey);
+    if (savedInbox && Array.isArray(savedInbox.conversations)) {
+      const conversations = savedInbox.conversations.map((item) => item.id === conversationId
+        ? {
+          ...item,
+          ...(!syncError && sentMessage ? {
+            lastMessage: sentMessage.text,
+            lastMessageAt: sentMessage.createdAt,
+            lastMessageSenderId: sentMessage.senderId,
+          } : {}),
+        }
+        : item).sort((first, second) =>
+        new Date(second.lastMessageAt || 0).getTime() - new Date(first.lastMessageAt || 0).getTime()
+      );
+      await putOfflineRecord(inboxKey, userId, { ...savedInbox, conversations, cachedAt: Date.now() });
+    }
   }
 };
 
@@ -833,10 +837,27 @@ const normalizeAdminBroadcastHistory = (broadcasts) => broadcasts
     audience: item.audience,
     message: item.message,
     sentAt: new Date(item.sentAt).toISOString(),
-    recipientCount: Number.isFinite(item.recipientCount) ? item.recipientCount : 0,
+    recipientCount: Number.isFinite(item.recipientCount) && item.recipientCount >= 0 ? item.recipientCount : null,
+    customerCount: Number.isFinite(item.customerCount) && item.customerCount >= 0 ? item.customerCount : null,
+    salonOwnerCount: Number.isFinite(item.salonOwnerCount) && item.salonOwnerCount >= 0 ? item.salonOwnerCount : null,
   }))
   .sort((first, second) => new Date(second.sentAt).getTime() - new Date(first.sentAt).getTime())
   .slice(0, 5);
+
+const getBroadcastRecipientSummary = (item) => {
+  if (item.audience === 'customers') {
+    const count = item.customerCount ?? item.recipientCount;
+    return `${count ?? '—'} customer${count === 1 ? '' : 's'}`;
+  }
+  if (item.audience === 'salon_owners') {
+    const count = item.salonOwnerCount ?? item.recipientCount;
+    return `${count ?? '—'} salon owner${count === 1 ? '' : 's'}`;
+  }
+  if (Number.isFinite(item.customerCount) && Number.isFinite(item.salonOwnerCount)) {
+    return `${item.customerCount} customer${item.customerCount === 1 ? '' : 's'} · ${item.salonOwnerCount} salon owner${item.salonOwnerCount === 1 ? '' : 's'}`;
+  }
+  return `${item.recipientCount ?? '—'} recipients`;
+};
 
 function AdminNotificationBroadcast({ userId }) {
   const [formOpen, setFormOpen] = useState(false);
@@ -846,6 +867,7 @@ function AdminNotificationBroadcast({ userId }) {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [recentSent, setRecentSent] = useState([]);
+  const [historyExpanded, setHistoryExpanded] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyWarning, setHistoryWarning] = useState('');
   const showSendingLoader = useDelayedLoader(sending);
@@ -949,9 +971,6 @@ function AdminNotificationBroadcast({ userId }) {
         setNotice('');
         setFormOpen(true);
       }}>＋ Create notification</button>}
-      <div className="admin-notification-broadcast-heading">
-        <div><h3>Send a notification</h3><p className="muted">To selected accounts’ notification bells.</p></div>
-      </div>
       {formOpen && <form className="admin-announcement-form" onSubmit={sendNotification}>
         <label>Send to
           <select value={audience} onChange={(event) => setAudience(event.target.value)}>
@@ -970,24 +989,35 @@ function AdminNotificationBroadcast({ userId }) {
         </div>
       </form>}
       {notice && <p className="profile-success" role="status">{notice}</p>}
-      {recentSent.length > 0 && <section className="admin-notification-history" aria-label="Recent notifications sent by this admin">
-        <div className="admin-notification-history-heading">
-          <strong>Recently sent</strong>
-          <span>Synced to your admin account</span>
-        </div>
-        <ol>
-          {recentSent.map((item, index) => (
-            <li key={`${item.sentAt}-${index}`}>
-              <span className="admin-notification-history-audience">
-                {item.audience === 'both' ? 'Both' : item.audience === 'customers' ? 'Customers' : 'Salon owners'}
-              </span>
-              <span className="admin-notification-history-message" title={item.message}>{item.message}</span>
-              <time dateTime={item.sentAt}>{new Date(item.sentAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</time>
-            </li>
-          ))}
-        </ol>
-      </section>}
-      {historyLoading && recentSent.length === 0 && <p className="admin-notification-history-loading" role="status"><span className="inline-loading-spinner" aria-hidden="true" />Loading recent notifications…</p>}
+      <button
+        className="admin-history-toggle"
+        type="button"
+        aria-expanded={historyExpanded}
+        aria-controls="admin-broadcast-history"
+        onClick={() => setHistoryExpanded((expanded) => !expanded)}
+      >
+        <span>Latest notifications ({recentSent.length})</span>
+        <svg className="admin-history-toggle-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m5 7.5 5 5 5-5" /></svg>
+      </button>
+      <section id="admin-broadcast-history" className="admin-notification-history" aria-label="Recent notifications sent by this admin" hidden={!historyExpanded}>
+        {recentSent.length > 0 ? (
+          <ol>
+            {recentSent.slice(0, 5).map((item) => (
+              <li key={item.id}>
+                <div className="admin-notification-history-meta">
+                  <span className="admin-notification-history-audience">{getBroadcastRecipientSummary(item)}</span>
+                  <time dateTime={item.sentAt}>{new Date(item.sentAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</time>
+                </div>
+                <p className="admin-notification-history-message">{item.message}</p>
+              </li>
+            ))}
+          </ol>
+        ) : historyLoading ? (
+          <p className="admin-notification-history-loading" role="status"><span className="inline-loading-spinner" aria-hidden="true" />Loading recent notifications…</p>
+        ) : (
+          <p className="muted">No notifications sent yet.</p>
+        )}
+      </section>
       {historyWarning && <p className="admin-notification-history-warning" role="status">{historyWarning}</p>}
     </div>
   );
@@ -1005,6 +1035,7 @@ function LoadingState({ children, className = '' }) {
 function AnnouncementManager({ onChanged, userId }) {
   const [announcements, setAnnouncements] = useState([]);
   const [formOpen, setFormOpen] = useState(false);
+  const [historyExpanded, setHistoryExpanded] = useState(false);
   const [audience, setAudience] = useState('both');
   const [message, setMessage] = useState('');
   const [duration, setDuration] = useState('10m');
@@ -1020,6 +1051,11 @@ function AnnouncementManager({ onChanged, userId }) {
   const [notice, setNotice] = useState('');
   const showSavingLoader = useDelayedLoader(saving);
   const cacheKey = userId ? `admin-announcements:${userId}` : '';
+  const recentAnnouncements = useMemo(() => [...announcements]
+    .sort((first, second) =>
+      new Date(second.createdAt || second.startsAt).getTime() - new Date(first.createdAt || first.startsAt).getTime()
+    )
+    .slice(0, 5), [announcements]);
 
   const loadAnnouncements = useCallback(async () => {
     try {
@@ -1199,39 +1235,50 @@ function AnnouncementManager({ onChanged, userId }) {
         </form>}
 
         <div className="admin-announcement-list">
-          <h3>Scheduled &amp; published</h3>
+          <button
+            className="admin-history-toggle"
+            type="button"
+            aria-expanded={historyExpanded}
+            aria-controls="admin-announcement-history"
+            onClick={() => setHistoryExpanded((expanded) => !expanded)}
+          >
+            <span>Latest general messages ({recentAnnouncements.length})</span>
+            <svg className="admin-history-toggle-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m5 7.5 5 5 5-5" /></svg>
+          </button>
           {loadError && <p className="form-error" role="alert">{loadError}</p>}
           {cacheWarning && <p className="admin-notification-history-warning" role="status">{cacheWarning}</p>}
-          {loading && <LoadingState className="page-loading-state-compact">Loading messages…</LoadingState>}
-          {!loading && !announcements.length && <p className="muted">No scheduled or active messages.</p>}
-          {announcements.map((announcement) => {
-            const isLive = new Date(announcement.startsAt) <= new Date();
-            return (
-              <article className="admin-announcement-card" key={announcement.id}>
-                <div className="admin-announcement-card-copy">
-                  <div className="admin-announcement-card-meta">
-                    <span className={`status-pill ${isLive ? 'status-completed' : 'status-waiting'}`}>{isLive ? 'Published' : 'Scheduled'}</span>
-                    <span>{announcement.audience === 'both' ? 'Customers & salon owners' : announcement.audience === 'customers' ? 'Customers' : 'Salon owners'}</span>
+          <div id="admin-announcement-history" className="admin-announcement-history" hidden={!historyExpanded}>
+            {loading && <LoadingState className="page-loading-state-compact">Loading messages…</LoadingState>}
+            {!loading && !recentAnnouncements.length && <p className="muted">No scheduled or active messages.</p>}
+            {recentAnnouncements.map((announcement) => {
+              const isLive = new Date(announcement.startsAt) <= new Date();
+              return (
+                <article className="admin-announcement-card" key={announcement.id}>
+                  <div className="admin-announcement-card-copy">
+                    <div className="admin-announcement-card-meta">
+                      <span className={`status-pill ${isLive ? 'status-completed' : 'status-waiting'}`}>{isLive ? 'Published' : 'Scheduled'}</span>
+                      <span>{announcement.audience === 'both' ? 'Customers & salon owners' : announcement.audience === 'customers' ? 'Customers' : 'Salon owners'}</span>
+                    </div>
+                    <p>{announcement.message}</p>
+                    <small>{new Date(announcement.startsAt).toLocaleString()} – {new Date(announcement.expiresAt).toLocaleString()}</small>
                   </div>
-                  <p>{announcement.message}</p>
-                  <small>{new Date(announcement.startsAt).toLocaleString()} – {new Date(announcement.expiresAt).toLocaleString()}</small>
-                </div>
-                <div className="admin-announcement-card-actions">
-                  {deletingId === announcement.id ? (
-                    <>
-                      <button className="button button-confirm-danger button-small" type="button" onClick={() => deleteAnnouncement(announcement.id)}>Confirm delete</button>
-                      <button className="button button-soft button-small" type="button" onClick={() => setDeletingId('')}>Cancel</button>
-                    </>
-                  ) : (
-                    <>
-                      <button className="button button-soft button-small" type="button" onClick={() => editAnnouncement(announcement)}>Edit</button>
-                      <button className="text-button danger-text" type="button" onClick={() => setDeletingId(announcement.id)}>Delete</button>
-                    </>
-                  )}
-                </div>
-              </article>
-            );
-          })}
+                  <div className="admin-announcement-card-actions">
+                    {deletingId === announcement.id ? (
+                      <>
+                        <button className="button button-confirm-danger button-small" type="button" onClick={() => deleteAnnouncement(announcement.id)}>Confirm delete</button>
+                        <button className="button button-soft button-small" type="button" onClick={() => setDeletingId('')}>Cancel</button>
+                      </>
+                    ) : (
+                      <>
+                        <button className="button button-soft button-small" type="button" onClick={() => editAnnouncement(announcement)}>Edit</button>
+                        <button className="text-button danger-text" type="button" onClick={() => setDeletingId(announcement.id)}>Delete</button>
+                      </>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
         </div>
       </div>
       <AdminNotificationBroadcast userId={userId} />
@@ -2323,7 +2370,16 @@ function SearchableAdminSelect({ label, value, options, placeholder, onChange, s
   );
 }
 
-function AdminManagement({ customers = [], salons = [], bookingFocus, onBookingFocusConsumed, onChanged, onConfirm }) {
+const mergeAdminManagementRecords = (preferredRecords, additionalRecords) => {
+  const merged = new Map();
+  for (const record of [...preferredRecords, ...additionalRecords]) {
+    const id = String(record.id || record._id || '');
+    if (id) merged.set(id, record);
+  }
+  return [...merged.values()];
+};
+
+function AdminManagement({ userId, customers = [], salons = [], bookingFocus, onBookingFocusConsumed, onChanged, onConfirm }) {
   const [section, setSection] = useState('bookings');
   const [search, setSearch] = useState('');
   const [bookingFocusId, setBookingFocusId] = useState(bookingFocus?.bookingId || '');
@@ -2334,6 +2390,7 @@ function AdminManagement({ customers = [], salons = [], bookingFocus, onBookingF
   const [bookingFromDate, setBookingFromDate] = useState('');
   const [bookingToDate, setBookingToDate] = useState('');
   const [records, setRecords] = useState([]);
+  const [recordsKey, setRecordsKey] = useState('');
   const [page, setPage] = useState(1);
   const [pages, setPages] = useState(1);
   const [loading, setLoading] = useState(false);
@@ -2345,15 +2402,51 @@ function AdminManagement({ customers = [], salons = [], bookingFocus, onBookingF
   const [createDraft, setCreateDraft] = useState(null);
   const [saving, setSaving] = useState(false);
   const requestIdRef = useRef(0);
+  const recordsRef = useRef(records);
+  recordsRef.current = records;
+  const recordsKeyRef = useRef(recordsKey);
+  recordsKeyRef.current = recordsKey;
   const appliedBookingFocusRef = useRef(bookingFocus?.requestId || 0);
   const focusedBookingRef = useRef(null);
   const createServiceList = useLoadMore(createDraft?.services || [], `create:${section}:${creating}`);
   const editServiceList = useLoadMore(draft?.services || [], `edit:${editingId}`);
+  const recordsCacheKey = useMemo(() => {
+    const filters = section === 'bookings'
+      ? { search: search.trim(), bookingFocusId, bookingStatus, bookingCustomer, bookingSalon, bookingFromDate, bookingToDate }
+      : { search: search.trim(), activeFilter };
+    return userId
+      ? `admin-management:${userId}:${section}:${encodeURIComponent(JSON.stringify(filters))}`
+      : '';
+  }, [userId, section, search, activeFilter, bookingFocusId, bookingStatus, bookingCustomer, bookingSalon, bookingFromDate, bookingToDate]);
+  const visibleRecords = recordsKey === recordsCacheKey ? records : [];
 
   const loadRecords = useCallback(async (requestedPage = page) => {
     const requestId = ++requestIdRef.current;
-    setLoading(true);
     setError('');
+    let baseRecords = recordsKeyRef.current === recordsCacheKey ? recordsRef.current : [];
+    let hasCachedRecords = false;
+    let cachedPage = page;
+    if (requestedPage === 1 && recordsCacheKey) {
+      try {
+        const cached = await getOfflineRecord(recordsCacheKey);
+        if (requestId !== requestIdRef.current) return;
+        if (cached && Array.isArray(cached.records)) {
+          baseRecords = cached.records;
+          hasCachedRecords = true;
+          cachedPage = Number.isInteger(cached.page) && cached.page > 0 ? cached.page : 1;
+          setRecords(baseRecords);
+          setRecordsKey(recordsCacheKey);
+          setPages(Number.isInteger(cached.pages) && cached.pages > 0 ? cached.pages : 1);
+          setPage(cachedPage);
+          setLoading(false);
+        }
+      } catch (storageError) {
+        console.error('Could not restore admin management records from this device.', storageError);
+        setError('Saved management records could not be opened; loading the latest records.');
+      }
+    }
+    if (!hasCachedRecords && !baseRecords.length) setLoading(true);
+    else setLoading(false);
     try {
       const params = new URLSearchParams({ page: String(requestedPage), limit: String(LIST_PAGE_SIZE) });
       if (search.trim()) params.set('search', search.trim());
@@ -2383,23 +2476,45 @@ function AdminManagement({ customers = [], salons = [], bookingFocus, onBookingF
         throw new Error('The server returned an invalid records response. Please refresh and try again.');
       }
       if (requestId !== requestIdRef.current) return;
-      setRecords((current) => requestedPage === 1
-        ? nextRecords
-        : [
-          ...current.map((record) => nextRecords.find((item) => (item.id || item._id) === (record.id || record._id)) || record),
-          ...nextRecords.filter((record) => !current.some((item) => (item.id || item._id) === (record.id || record._id))),
-        ]);
-      if (requestedPage === 1) setPage(1);
-      setPages(result.pages || 1);
+      setError('');
+      const currentRecords = requestedPage === 1
+        ? baseRecords
+        : recordsKeyRef.current === recordsCacheKey ? recordsRef.current : [];
+      const refreshedRecords = requestedPage === 1
+        ? mergeAdminManagementRecords(nextRecords, currentRecords)
+        : mergeAdminManagementRecords(currentRecords, nextRecords);
+      const nextPages = result.pages || 1;
+      setRecords(refreshedRecords);
+      setRecordsKey(recordsCacheKey);
+      setPages(nextPages);
+      if (cachedPage > nextPages) setPage(nextPages);
+      if (recordsCacheKey) {
+        try {
+          await putOfflineRecord(recordsCacheKey, userId, {
+            records: refreshedRecords,
+            page: Math.min(cachedPage || requestedPage, nextPages),
+            pages: nextPages,
+            cachedAt: Date.now(),
+          });
+        } catch (storageError) {
+          console.error('Could not save admin management records on this device.', storageError);
+          if (requestId === requestIdRef.current) setError('Records loaded, but could not be saved on this device.');
+        }
+      }
     } catch (requestError) {
       if (requestId === requestIdRef.current) {
-        if (requestedPage === 1) setRecords([]);
-        setError(requestError.message);
+        if (!hasCachedRecords && !baseRecords.length && requestedPage === 1) {
+          setRecords([]);
+          setRecordsKey(recordsCacheKey);
+          setError(requestError.message);
+        } else {
+          setError(`Could not refresh records. Showing saved records. ${requestError.message}`);
+        }
       }
     } finally {
       if (requestId === requestIdRef.current) setLoading(false);
     }
-  }, [section, search, activeFilter, bookingStatus, bookingCustomer, bookingSalon, bookingFromDate, bookingToDate, bookingFocusId, page]);
+  }, [section, search, activeFilter, bookingStatus, bookingCustomer, bookingSalon, bookingFromDate, bookingToDate, bookingFocusId, page, recordsCacheKey, userId]);
 
   useEffect(() => {
     if (!bookingFocus?.bookingId || bookingFocus.requestId === appliedBookingFocusRef.current) return;
@@ -2422,10 +2537,10 @@ function AdminManagement({ customers = [], salons = [], bookingFocus, onBookingF
 
   useEffect(() => {
     if (bookingFocus?.bookingId !== bookingFocusId) return;
-    if (section !== 'bookings' || !bookingFocusId || !records.some((record) => (record.id || record._id) === bookingFocusId)) return;
+    if (section !== 'bookings' || !bookingFocusId || !visibleRecords.some((record) => (record.id || record._id) === bookingFocusId)) return;
     focusedBookingRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     onBookingFocusConsumed(bookingFocus?.requestId);
-  }, [section, bookingFocusId, records, bookingFocus?.bookingId, bookingFocus?.requestId, onBookingFocusConsumed]);
+  }, [section, bookingFocusId, visibleRecords, bookingFocus?.bookingId, bookingFocus?.requestId, onBookingFocusConsumed]);
 
   useEffect(() => {
     const timer = window.setTimeout(loadRecords, 250);
@@ -2445,9 +2560,8 @@ function AdminManagement({ customers = [], salons = [], bookingFocus, onBookingF
     }
     setSection(nextSection);
     setPage(1);
-    setRecords([]);
     setPages(1);
-    setLoading(true);
+    setLoading(false);
     setError('');
     setEditingId('');
     setDraft(null);
@@ -2818,10 +2932,10 @@ function AdminManagement({ customers = [], salons = [], bookingFocus, onBookingF
         </form>
       )}
 
-      {loading && <LoadingState className="admin-records-loading">Loading records…</LoadingState>}
-      {!loading && !records.length && <div className="panel-box profile-empty"><p className="muted">No matching records.</p></div>}
+      {loading && recordsKey !== recordsCacheKey && <LoadingState className="admin-records-loading">Loading records…</LoadingState>}
+      {!loading && recordsKey === recordsCacheKey && !visibleRecords.length && <div className="panel-box profile-empty"><p className="muted">No matching records.</p></div>}
       <div className="admin-record-list">
-        {records.map((record) => {
+        {visibleRecords.map((record) => {
           if (!record || typeof record !== 'object') return null;
           const recordId = record.id || record._id;
           const isEditing = editingId === recordId;
@@ -3199,6 +3313,7 @@ function MessagesPage({
   usingOfflineSession = false,
   initialConversationId,
   onConversationChange,
+  onConfirm,
   onOpenAdminChat,
   openingAdminChat = false,
   openingAdminChatLoader = false,
@@ -3213,6 +3328,9 @@ function MessagesPage({
   const [loadingConversation, setLoadingConversation] = useState(Boolean(initialConversationId));
   const [draft, setDraft] = useState('');
   const [replyingTo, setReplyingTo] = useState(null);
+  const [messageMenuId, setMessageMenuId] = useState('');
+  const [messageMenuOpensUp, setMessageMenuOpensUp] = useState(false);
+  const [deletingMessageId, setDeletingMessageId] = useState('');
   const [search, setSearch] = useState('');
   const [recipients, setRecipients] = useState([]);
   const [selectedRecipient, setSelectedRecipient] = useState(null);
@@ -3221,19 +3339,32 @@ function MessagesPage({
   const [sending, setSending] = useState(false);
   const [loadingMoreChats, setLoadingMoreChats] = useState(false);
   const [hasMoreConversations, setHasMoreConversations] = useState(false);
-  const [conversationInfoOpen, setConversationInfoOpen] = useState(false);
+  const [participantDetailsOpen, setParticipantDetailsOpen] = useState(false);
+  const [showScrollToLatest, setShowScrollToLatest] = useState(false);
   const [error, setError] = useState('');
   const [ownerBlockSalonId, setOwnerBlockSalonId] = useState(ownerSalons[0]?.id || '');
   const inboxRequestRef = useRef(0);
   const conversationRequestRef = useRef(0);
   const loadedConversationPageRef = useRef(1);
   const loadingMoreChatsRef = useRef(false);
-  const conversationInfoTimerRef = useRef(null);
   const conversationsRef = useRef([]);
+  const conversationIdRef = useRef(conversationId);
+  const selectedRecipientRef = useRef(selectedRecipient);
+  const activeConversationRef = useRef(activeConversation);
   const chatHistoryRef = useRef(null);
   const messageElementsRef = useRef(new Map());
   const swipeStartRef = useRef(null);
   const pendingJumpMessageIdRef = useRef('');
+  const chatIsNearBottomRef = useRef(true);
+  conversationIdRef.current = conversationId;
+  selectedRecipientRef.current = selectedRecipient;
+  activeConversationRef.current = activeConversation;
+
+  useEffect(() => {
+    setMessageMenuId('');
+    setMessageMenuOpensUp(false);
+    setParticipantDetailsOpen(false);
+  }, [conversationId]);
 
   const loadInbox = useCallback(async (quiet = false) => {
     const requestId = quiet ? inboxRequestRef.current : ++inboxRequestRef.current;
@@ -3327,18 +3458,8 @@ function MessagesPage({
     }
   };
 
-  const showConversationInfo = () => {
-    setConversationInfoOpen(true);
-    window.clearTimeout(conversationInfoTimerRef.current);
-    conversationInfoTimerRef.current = window.setTimeout(() => setConversationInfoOpen(false), 4000);
-  };
-
-  const hideConversationInfo = () => {
-    window.clearTimeout(conversationInfoTimerRef.current);
-    setConversationInfoOpen(false);
-  };
-
   const chooseReplyTarget = (message) => {
+    setMessageMenuId('');
     if (message.pending || message.syncError) {
       setError(message.pending
         ? 'Wait for this message to sync before replying to it.'
@@ -3347,6 +3468,105 @@ function MessagesPage({
     }
     setReplyingTo(message);
     setError('');
+  };
+
+  const deleteMessage = async (message) => {
+    const confirmed = await onConfirm({
+      title: 'Delete this message?',
+      message: 'This will permanently delete the message for both people in this conversation. This action cannot be undone.',
+      confirmLabel: 'Delete message',
+      cancelLabel: 'Keep message',
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    setMessageMenuId('');
+    setDeletingMessageId(message.id);
+    setError('');
+    try {
+      const currentConversation = activeConversationRef.current;
+      if (!currentConversation) throw new Error('Open the conversation again before deleting this message.');
+      if (message.pending || message.syncError) {
+        if (!message.clientMessageId) throw new Error('This queued message could not be identified for deletion.');
+        await removeQueuedMessage(message.clientMessageId);
+      } else {
+        if (!isOnline || currentConversation.id.startsWith('pending:')) {
+          throw new Error('Connect to the internet before deleting a sent message.');
+        }
+        await api(`/api/messages/${currentConversation.id}/${message.id}`, { method: 'DELETE' });
+      }
+
+      const messages = currentConversation.messages
+        .filter((item) => item.id !== message.id)
+        .map((item) => item.replyTo?.messageId === message.id ? { ...item, replyTo: null } : item);
+      const latestMessage = [...messages].reverse().find((item) => !item.referenceSnapshot);
+      const updatedConversation = {
+        ...currentConversation,
+        messages,
+        lastMessage: latestMessage?.text || '',
+        lastMessageAt: latestMessage?.createdAt || null,
+        lastMessageSenderId: latestMessage?.senderId || '',
+        unreadCount: Math.max(0, Number(currentConversation.unreadCount || 0) - (
+          message.recipientId === user.id && !message.readAt ? 1 : 0
+        )),
+      };
+      activeConversationRef.current = updatedConversation;
+      setActiveConversation(updatedConversation);
+      if (replyingTo?.id === message.id) setReplyingTo(null);
+
+      const deletedUnread = message.recipientId === user.id && !message.readAt ? 1 : 0;
+      const updatedConversations = conversationsRef.current.map((conversation) => (
+        conversation.id === currentConversation.id
+          ? {
+            ...conversation,
+            lastMessage: updatedConversation.lastMessage,
+            lastMessageAt: updatedConversation.lastMessageAt,
+            lastMessageSenderId: updatedConversation.lastMessageSenderId,
+            unreadCount: Math.max(0, Number(conversation.unreadCount || 0) - deletedUnread),
+          }
+          : conversation
+      )).sort((first, second) =>
+        new Date(second.lastMessageAt || 0).getTime() - new Date(first.lastMessageAt || 0).getTime()
+      );
+      conversationsRef.current = updatedConversations;
+      setConversations(updatedConversations);
+      try {
+        await Promise.all([
+          putOfflineRecord(`messages:conversation:${user.id}:${currentConversation.id}`, user.id, {
+            ...updatedConversation,
+            cachedAt: Date.now(),
+          }),
+          putOfflineRecord(`messages:inbox:${user.id}`, user.id, {
+            conversations: updatedConversations,
+            pages: Math.max(loadedConversationPageRef.current, 1),
+            pagesLoaded: loadedConversationPageRef.current,
+            cachedAt: Date.now(),
+          }),
+        ]);
+      } catch (storageError) {
+        console.error('The message was deleted, but the saved chat copy could not be updated.', storageError);
+        setError('Message deleted, but this device could not update its saved chat copy.');
+      }
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setDeletingMessageId('');
+    }
+  };
+
+  const toggleMessageMenu = (event, message) => {
+    event.stopPropagation();
+    if (messageMenuId === message.id) {
+      setMessageMenuId('');
+      return;
+    }
+
+    const historyBounds = chatHistoryRef.current?.getBoundingClientRect();
+    const buttonBounds = event.currentTarget.getBoundingClientRect();
+    const availableBelow = historyBounds ? historyBounds.bottom - buttonBounds.bottom : 0;
+    const availableAbove = historyBounds ? buttonBounds.top - historyBounds.top : 0;
+    setMessageMenuOpensUp(availableBelow < 90 && availableAbove > availableBelow);
+    setMessageMenuId(message.id);
   };
 
   const beginMessageSwipe = (event, message) => {
@@ -3375,6 +3595,22 @@ function MessagesPage({
     target.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
+  const updateChatScrollPosition = () => {
+    const history = chatHistoryRef.current;
+    if (!history) return;
+    const isNearBottom = history.scrollHeight - history.clientHeight - history.scrollTop <= 72;
+    chatIsNearBottomRef.current = isNearBottom;
+    setShowScrollToLatest(!isNearBottom);
+  };
+
+  const scrollToLatestMessage = () => {
+    const history = chatHistoryRef.current;
+    if (!history) return;
+    chatIsNearBottomRef.current = true;
+    history.scrollTo({ top: history.scrollHeight, behavior: 'smooth' });
+    setShowScrollToLatest(false);
+  };
+
   const jumpToMessage = (replyTo, referencingMessageId) => {
     if (!replyTo?.messageId) return;
     if (messageElementsRef.current.has(replyTo.messageId)) {
@@ -3394,6 +3630,7 @@ function MessagesPage({
         text: replyTo.text,
         createdAt: replyTo.createdAt,
         readAt: null,
+        referenceSnapshot: true,
       };
       const messages = [...current.messages];
       messages.splice(referencingIndex < 0 ? 0 : referencingIndex, 0, referencedMessage);
@@ -3407,8 +3644,6 @@ function MessagesPage({
     pendingJumpMessageIdRef.current = '';
     scrollToMessage(pendingMessageId);
   }, [activeConversation?.messages]);
-
-  useEffect(() => () => window.clearTimeout(conversationInfoTimerRef.current), []);
 
   const loadConversation = useCallback(async (id, quiet = false) => {
     const requestId = ++conversationRequestRef.current;
@@ -3429,8 +3664,16 @@ function MessagesPage({
           let pendingMessages = [];
           try {
             const queuedMessages = await getQueuedMessages(user.id);
+            const participantId = String(
+              activeConversationRef.current?.id === id
+                ? activeConversationRef.current.participant?._id || activeConversationRef.current.participant?.id || ''
+                : cached.participant?._id || cached.participant?.id || ''
+            );
             pendingMessages = queuedMessages
-              .filter((message) => message.conversationId === id && message.message)
+              .filter((message) => (
+                message.conversationId === id ||
+                (!message.conversationId && participantId && String(message.recipientId) === participantId)
+              ) && message.message)
               .map((message) => message.message);
           } catch (storageError) {
             console.error('Could not read the pending message queue.', storageError);
@@ -3537,6 +3780,22 @@ function MessagesPage({
     setReplyingTo(null);
   }, [conversationId, selectedRecipient]);
 
+  useLayoutEffect(() => {
+    chatIsNearBottomRef.current = true;
+    setShowScrollToLatest(false);
+    if (chatHistoryRef.current) chatHistoryRef.current.scrollTop = chatHistoryRef.current.scrollHeight;
+  }, [conversationId, selectedRecipient]);
+
+  useLayoutEffect(() => {
+    const history = chatHistoryRef.current;
+    if (!history) return;
+    if (chatIsNearBottomRef.current) {
+      history.scrollTop = history.scrollHeight;
+    } else {
+      setShowScrollToLatest(true);
+    }
+  }, [activeConversation?.messages, conversationId]);
+
   useEffect(() => {
     if (user.isActive !== false) return;
     conversationsRef.current = [];
@@ -3574,9 +3833,20 @@ function MessagesPage({
   }, [activeConversation, conversationId, user.id]);
 
   useEffect(() => {
-    const refreshAfterSync = () => {
+    const refreshAfterSync = (event) => {
+      const { conversationId: syncedConversationId, recipientId } = event.detail || {};
+      const currentRecipientId = selectedRecipientRef.current?._id || selectedRecipientRef.current?.id ||
+        activeConversationRef.current?.localRecipientId;
+      if (syncedConversationId && recipientId && String(currentRecipientId) === String(recipientId)) {
+        setSelectedRecipient(null);
+        setSearch('');
+        setConversationId(syncedConversationId);
+        setActiveConversation((current) => current?.localRecipientId === String(recipientId)
+          ? { ...current, id: syncedConversationId }
+          : current);
+      }
       loadInbox(true);
-      if (conversationId) loadConversation(conversationId, true);
+      if (conversationIdRef.current) loadConversation(conversationIdRef.current, true);
     };
     window.addEventListener('salonflow:offline-sync-complete', refreshAfterSync);
     return () => window.removeEventListener('salonflow:offline-sync-complete', refreshAfterSync);
@@ -3621,15 +3891,27 @@ function MessagesPage({
       ? window.crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const queueCurrentMessage = async () => {
-      if (!conversationId || activeConversation?.id !== conversationId) {
-        throw new Error('Connect to the internet to start a new conversation.');
-      }
-      const participant = activeConversation.participant || {};
+      const currentConversation = conversationId && activeConversation?.id === conversationId
+        ? activeConversation
+        : null;
+      const participant = currentConversation?.participant || selectedRecipient;
+      const recipientId = String(participant?._id || participant?.id || '');
+      if (!recipientId) throw new Error('Choose a conversation recipient before sending a message.');
+      const localConversationId = currentConversation?.id || (
+        activeConversation?.localRecipientId === recipientId
+          ? activeConversation.id
+          : `pending:${recipientId}`
+      );
+      const conversationSnapshot = currentConversation || (
+        activeConversation?.localRecipientId === recipientId
+          ? activeConversation
+          : { id: localConversationId, localRecipientId: recipientId, participant, messages: [] }
+      );
       const localMessage = {
         id: clientMessageId,
         clientMessageId,
         senderId: user.id,
-        recipientId: String(participant._id || participant.id || ''),
+        recipientId,
         text,
         replyTo: replyingTo ? {
           messageId: replyingTo.id,
@@ -3641,25 +3923,46 @@ function MessagesPage({
         readAt: null,
         pending: true,
       };
-      await queueMessage({
-        clientMessageId,
-        userId: user.id,
-        conversationId,
-        text,
-        replyToMessageId: replyingTo?.id || '',
-        message: localMessage,
-        conversationSnapshot: activeConversation,
-        createdAt: Date.now(),
+      setActiveConversation((current) => {
+        const base = current && current.id === conversationSnapshot.id ? current : conversationSnapshot;
+        return {
+          ...base,
+          messages: [...(base.messages || []), localMessage].slice(-10),
+          lastMessage: text,
+          lastMessageAt: localMessage.createdAt,
+          lastMessageSenderId: user.id,
+        };
       });
-      setActiveConversation((current) => current && ({
-        ...current,
-        messages: [...current.messages, localMessage].slice(-10),
-        lastMessage: text,
-        lastMessageAt: localMessage.createdAt,
-        lastMessageSenderId: user.id,
-      }));
+      try {
+        await queueMessage({
+          clientMessageId,
+          userId: user.id,
+          conversationId: currentConversation?.id || '',
+          localConversationId,
+          recipientId,
+          text,
+          replyToMessageId: replyingTo?.id || '',
+          message: localMessage,
+          conversationSnapshot,
+          createdAt: Date.now(),
+        });
+      } catch (queueError) {
+        setActiveConversation((current) => {
+          if (!current || current.id !== conversationSnapshot.id) return current;
+          const messages = current.messages.filter((message) => message.clientMessageId !== clientMessageId);
+          const lastMessage = messages[messages.length - 1];
+          return {
+            ...current,
+            messages,
+            lastMessage: lastMessage?.text || conversationSnapshot.lastMessage || '',
+            lastMessageAt: lastMessage?.createdAt || conversationSnapshot.lastMessageAt || null,
+            lastMessageSenderId: lastMessage?.senderId || conversationSnapshot.lastMessageSenderId || '',
+          };
+        });
+        throw queueError;
+      }
       const updatedConversations = conversationsRef.current.map((conversation) =>
-        conversation.id === conversationId
+        conversation.id === currentConversation?.id
           ? {
             ...conversation,
             lastMessage: text,
@@ -3670,17 +3973,19 @@ function MessagesPage({
       ).sort((first, second) =>
         new Date(second.lastMessageAt || 0).getTime() - new Date(first.lastMessageAt || 0).getTime()
       );
-      conversationsRef.current = updatedConversations;
-      setConversations(updatedConversations);
-      try {
-        await putOfflineRecord(`messages:inbox:${user.id}`, user.id, {
-          conversations: updatedConversations,
-          pages: Math.max(loadedConversationPageRef.current, 1),
-          pagesLoaded: loadedConversationPageRef.current,
-          cachedAt: Date.now(),
-        });
-      } catch (storageError) {
-        console.error('Could not update the saved conversation list.', storageError);
+      if (currentConversation) {
+        conversationsRef.current = updatedConversations;
+        setConversations(updatedConversations);
+        try {
+          await putOfflineRecord(`messages:inbox:${user.id}`, user.id, {
+            conversations: updatedConversations,
+            pages: Math.max(loadedConversationPageRef.current, 1),
+            pagesLoaded: loadedConversationPageRef.current,
+            cachedAt: Date.now(),
+          });
+        } catch (storageError) {
+          console.error('Could not update the saved conversation list.', storageError);
+        }
       }
       setDraft('');
       setReplyingTo(null);
@@ -3688,53 +3993,9 @@ function MessagesPage({
     };
 
     try {
-      if (!isOnline) {
-        await queueCurrentMessage();
-        return;
-      }
-      const result = selectedRecipient
-        ? await api('/api/messages/start', {
-          method: 'POST',
-          body: JSON.stringify({
-            recipientId: selectedRecipient._id || selectedRecipient.id,
-            message: text,
-            clientMessageId,
-          }),
-        })
-        : await api(`/api/messages/${conversationId}`, {
-          method: 'POST',
-          body: JSON.stringify({
-            message: text,
-            replyToMessageId: replyingTo?.id,
-            clientMessageId,
-          }),
-        });
-      setDraft('');
-      setReplyingTo(null);
-      if (result.conversationId && result.conversationId !== conversationId) {
-        setConversationId(result.conversationId);
-      } else if (result.sentMessage) {
-        setActiveConversation((current) => current && ({
-          ...current,
-          messages: [...current.messages, result.sentMessage].slice(-10),
-          lastMessage: result.sentMessage.text,
-          lastMessageAt: result.sentMessage.createdAt,
-          lastMessageSenderId: user.id,
-        }));
-      }
-      setSelectedRecipient(null);
-      setSearch('');
-      await loadInbox(true);
-    } catch (requestError) {
-      if (isTransientNetworkError(requestError)) {
-        try {
-          await queueCurrentMessage();
-        } catch (queueError) {
-          setError(queueError.message);
-        }
-      } else {
-        setError(requestError.message);
-      }
+      await queueCurrentMessage();
+    } catch (queueError) {
+      setError(queueError.message);
     } finally {
       setSending(false);
     }
@@ -3883,65 +4144,97 @@ function MessagesPage({
             : <div className="messages-chat-placeholder"><span aria-hidden="true">✉</span><h2>Select a conversation</h2><p className="muted">Only you and the other participant can view these messages. Chats keep the latest 10 messages.</p></div>)}
           {(activeConversation || selectedRecipient) && <div className="messages-chat-content">
             <header className="messages-chat-heading">
-              <button type="button" className="text-button messages-back-to-inbox" aria-label="Back to conversations" onClick={() => { setConversationId(''); setSelectedRecipient(null); }}>
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
-              </button>
               <span className={`messages-avatar ${selectedChatParticipant?.profileImage ? 'has-image' : ''}`}>
                 {selectedChatParticipant?.profileImage
                   ? <img src={selectedChatParticipant.profileImage} alt="" />
                   : getInitials(selectedChatParticipant?.name || 'User')}
               </span>
               <div className="messages-chat-person">
-                <strong>{selectedChatParticipant?.name || 'SalonFlow user'}</strong>
-                <div className="messages-chat-details">
-                  <small>Email: {selectedChatParticipant?.email || 'Not available'}</small>
-                  {user.role === 'admin' && <small>UID: {selectedChatParticipant?.uid || 'Not available'}</small>}
-                  {canShowParticipantPhone && <small>Phone: {callNumber || 'Not available'}</small>}
-                  {['admin', 'user'].includes(user.role) && selectedChatParticipant?.salonNames?.length > 0 && <small>Salon: {selectedChatParticipant.salonNames.join(', ')}</small>}
+                <div className="messages-chat-title">
+                  <strong>{selectedChatParticipant?.name || 'SalonFlow user'}</strong>
+                  <div
+                    className="messages-profile-details-wrap"
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget)) setParticipantDetailsOpen(false);
+                  }}
+                  >
+                    <button
+                      type="button"
+                      className="messages-profile-toggle"
+                      aria-label="Show participant details and actions"
+                      aria-expanded={participantDetailsOpen}
+                      aria-controls="messages-participant-details"
+                      title="Participant details and actions"
+                      onClick={() => setParticipantDetailsOpen((open) => !open)}
+                    >
+                      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+                    </button>
+                    {participantDetailsOpen && <div className="messages-profile-popover" id="messages-participant-details" role="region" aria-label="Participant details and actions">
+                      <div className="messages-chat-details">
+                        <small>Email: {selectedChatParticipant?.email || 'Not available'}</small>
+                        {user.role === 'admin' && <small>UID: {selectedChatParticipant?.uid || 'Not available'}</small>}
+                        {canShowParticipantPhone && <small>Phone: {callNumber || 'Not available'}</small>}
+                        {['admin', 'user'].includes(user.role) && selectedChatParticipant?.salonNames?.length > 0 && <small>Salon: {selectedChatParticipant.salonNames.join(', ')}</small>}
+                      </div>
+                      <small className="messages-retention-note">Only the latest 10 messages are stored.</small>
+                      {(user.role === 'admin' || (['admin', 'user'].includes(user.role) && salonProfiles.length > 0) || (isOwnerCustomerConversation && ownerSalons.length > 0)) && <div className="messages-profile-actions">
+                        {user.role === 'admin' && selectedChatParticipant && <button className="messages-action-button" type="button" onClick={changeAdminBlock}>
+                          {selectedChatParticipant.isActive === false ? 'Unblock account' : 'Block account'}
+                        </button>}
+                        {['admin', 'user'].includes(user.role) && salonProfiles.length > 0 && <span className="messages-salon-profile-links">
+                          {salonProfiles.map((salon) => <a
+                            className="messages-salon-profile-link"
+                            href={getSalonProfileUrl(salon.id)}
+                            key={salon.id}
+                            aria-label={`Book an appointment at ${salon.name}`}
+                            title={`Open ${salon.name} booking profile`}
+                          >
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10h16v10H4zM3 10l2-6h14l2 6M8 20v-6h4v6M15 14h2" /></svg>
+                            <span>{salonProfiles.length === 1 ? 'Book this salon' : `Book ${salon.name}`}</span>
+                            <span aria-hidden="true">→</span>
+                          </a>)}
+                        </span>}
+                        {isOwnerCustomerConversation && ownerSalons.length > 0 && <div className="messages-owner-block">
+                          <select aria-label="Select salon for customer block" value={ownerBlockSalonId} onChange={(event) => setOwnerBlockSalonId(event.target.value)}>
+                            {ownerSalons.map((salon) => <option value={salon.id} key={salon.id}>{salon.name}</option>)}
+                          </select>
+                          <button className="messages-action-button" type="button" onClick={changeOwnerBlock}>
+                            {isBlockedInSelectedSalon ? 'Unblock at salon' : 'Block at salon'}
+                          </button>
+                        </div>}
+                      </div>}
+                    </div>}
+                  </div>
                 </div>
               </div>
               <div className="messages-chat-actions">
-                {canOfferCall && (phoneHref
+                {canOfferCall && phoneHref
                   ? <a className="messages-action-icon messages-call-icon" href={phoneHref} aria-label={`Call ${mobileNumber ? selectedChatParticipant.name : salonCallContact?.salonName || selectedChatParticipant.name}`} title={`Call ${mobileNumber ? selectedChatParticipant.name : salonCallContact?.salonName || selectedChatParticipant.name}`}>
                     <PhoneIcon />
                   </a>
-                  : <button className="messages-action-icon messages-call-icon" type="button" aria-label="Phone number unavailable" title="No phone number is saved for this account" disabled>
+                  : <button className="messages-action-icon messages-call-icon" type="button" aria-label="Calling unavailable" title={canOfferCall ? 'No phone number is saved for this account' : 'Calling is unavailable for this conversation'} disabled>
                     <PhoneIcon />
-                  </button>)}
-                {user.role === 'admin' && selectedChatParticipant && <button className="messages-action-button" type="button" onClick={changeAdminBlock}>
-                  {selectedChatParticipant.isActive === false ? 'Unblock account' : 'Block account'}
-                </button>}
-                {['admin', 'user'].includes(user.role) && salonProfiles.length > 0 && <span className="messages-salon-profile-links">
-                  {salonProfiles.map((salon) => <a
-                    className="messages-salon-profile-link"
-                    href={getSalonProfileUrl(salon.id)}
-                    key={salon.id}
-                    aria-label={`Book an appointment at ${salon.name}`}
-                    title={`Open ${salon.name} booking profile`}
-                  >
-                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10h16v10H4zM3 10l2-6h14l2 6M8 20v-6h4v6M15 14h2" /></svg>
-                    <span>{salonProfiles.length === 1 ? 'Book this salon' : `Book ${salon.name}`}</span>
-                    <span aria-hidden="true">→</span>
-                  </a>)}
-                </span>}
-                {isOwnerCustomerConversation && ownerSalons.length > 0 && <div className="messages-owner-block">
-                  <select aria-label="Select salon for customer block" value={ownerBlockSalonId} onChange={(event) => setOwnerBlockSalonId(event.target.value)}>
-                    {ownerSalons.map((salon) => <option value={salon.id} key={salon.id}>{salon.name}</option>)}
-                  </select>
-                  <button className="messages-action-button" type="button" onClick={changeOwnerBlock}>
-                    {isBlockedInSelectedSalon ? 'Unblock at salon' : 'Block at salon'}
-                  </button>
-                </div>}
+                  </button>}
               </div>
-              <div className="messages-info-wrap" onMouseEnter={showConversationInfo} onMouseLeave={hideConversationInfo}>
-                <button type="button" className="messages-retention-info" aria-label="Chat privacy information" aria-expanded={conversationInfoOpen} onClick={showConversationInfo} onFocus={showConversationInfo} onBlur={hideConversationInfo}>ⓘ</button>
-                {conversationInfoOpen && <div className="messages-info-popover" role="tooltip">
-                  This is a private one-to-one conversation. Messages are stored on SalonFlow’s server. Only the latest 10 messages are kept in the active chat; reply quotes retain a snapshot of the referenced text.
-                </div>}
-              </div>
+              <button type="button" className="text-button messages-close-chat" aria-label="Close conversation" title="Close conversation" onClick={() => {
+                setConversationId('');
+                setSelectedRecipient(null);
+                setActiveConversation(null);
+                setError('');
+              }}>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+              </button>
             </header>
-            <div className="messages-chat-history" ref={chatHistoryRef} aria-live="polite">
-              <p className="messages-privacy-notice">Private one-to-one chat · Latest 10 messages are retained; reply quotes keep the referenced text.</p>
+            <div className="messages-chat-history-wrap">
+              <div
+                className="messages-chat-history"
+                ref={chatHistoryRef}
+                onScroll={updateChatScrollPosition}
+                onClick={(event) => {
+                  if (!event.target.closest('.chat-message-menu-wrap')) setMessageMenuId('');
+                }}
+                aria-live="polite"
+              >
               {activeConversation?.messages.map((message) => {
                 const referencedMessage = message.replyTo
                   ? activeConversation.messages.find((item) => item.id === message.replyTo.messageId)
@@ -3949,6 +4242,14 @@ function MessagesPage({
                 const replyAuthor = message.replyTo?.senderId === user.id
                   ? 'You'
                   : selectedChatParticipant?.name || 'Message';
+                const status = message.pending ? 'queued' : message.syncError ? 'failed' : message.readAt ? 'read' : message.deliveredAt ? 'delivered' : 'sent';
+                const statusLabel = {
+                  queued: 'Waiting to send',
+                  failed: 'Message not sent',
+                  sent: 'Sent',
+                  delivered: 'Delivered',
+                  read: 'Read',
+                }[status];
                 return <div
                   key={message.id}
                   id={`chat-message-${message.id}`}
@@ -3956,7 +4257,7 @@ function MessagesPage({
                     if (element) messageElementsRef.current.set(message.id, element);
                     else messageElementsRef.current.delete(message.id);
                   }}
-                  className={`chat-message ${message.senderId === user.id ? 'sent' : 'received'}`}
+                  className={`chat-message ${message.senderId === user.id ? 'sent' : 'received'} ${message.senderId === user.id && message.readAt ? 'is-read' : ''} ${messageMenuId === message.id ? 'is-menu-open' : ''}`}
                   onPointerDown={(event) => beginMessageSwipe(event, message)}
                   onPointerUp={(event) => finishMessageSwipe(event, message)}
                   onPointerCancel={() => { swipeStartRef.current = null; }}
@@ -3970,18 +4271,54 @@ function MessagesPage({
                   >
                     <strong>{replyAuthor}</strong><span>{message.replyTo.text}</span>
                   </button>}
-                  <p>{message.text}</p>
-                  {message.pending && <small className="muted" role="status">Saved on this device · waiting to send</small>}
+                  <div className="chat-message-bubble">
+                    <p>{message.text}</p>
+                    {!message.referenceSnapshot && <div className="chat-message-menu-wrap">
+                      <button
+                        className="chat-message-menu-toggle"
+                        type="button"
+                        aria-label="Message options"
+                        aria-haspopup="menu"
+                        aria-expanded={messageMenuId === message.id}
+                        title="Message options"
+                        onClick={(event) => toggleMessageMenu(event, message)}
+                      >
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+                      </button>
+                      {messageMenuId === message.id && <div className={`chat-message-menu${messageMenuOpensUp ? ' opens-up' : ''}`} role="menu">
+                        <button type="button" role="menuitem" onClick={() => chooseReplyTarget(message)}>Reply</button>
+                        {message.senderId === user.id && <button
+                            type="button"
+                            role="menuitem"
+                            className="is-danger"
+                            disabled={Boolean(deletingMessageId)}
+                            onClick={() => deleteMessage(message)}
+                          >{deletingMessageId === message.id ? 'Deleting…' : 'Delete'}</button>}
+                      </div>}
+                    </div>}
+                  </div>
                   {message.syncError && <small className="form-error" role="status">Not sent: {message.syncError}</small>}
                   <div className="chat-message-footer">
                     <time>{new Date(message.createdAt).toLocaleString()}</time>
-                    {!message.pending && !message.syncError && <button className="chat-message-reply-button" type="button" onClick={() => chooseReplyTarget(message)} aria-label="Reply to this message" title="Reply to this message">
-                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 6 6v1" /></svg>
-                    </button>}
+                    {message.senderId === user.id && !message.referenceSnapshot && <span className={`chat-message-status is-${status}`} role="img" aria-label={statusLabel} title={statusLabel}>
+                      {status === 'queued' ? (
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" /><path d="M8 4.5V8l2.5 1.5" /></svg>
+                      ) : status === 'failed' ? (
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" /><path d="M8 4.5v4M8 11.2v.3" /></svg>
+                      ) : status === 'delivered' || status === 'read' ? (
+                        <svg viewBox="0 0 18 16" aria-hidden="true"><path d="m1.5 8 3.5 3.5 7-7" /><path d="m6.5 8 3.5 3.5 7-7" /></svg>
+                      ) : (
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8 3.5 3.5 7-7" /></svg>
+                      )}
+                    </span>}
                   </div>
                 </div>;
               })}
-              {!activeConversation?.messages.length && <p className="muted messages-first-note">Start the conversation with a message.</p>}
+                {!activeConversation?.messages.length && <p className="muted messages-first-note">Start the conversation with a message.</p>}
+              </div>
+              {showScrollToLatest && <button className="messages-scroll-to-latest" type="button" onClick={scrollToLatestMessage} aria-label="Scroll to latest messages" title="Scroll to latest messages">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+              </button>}
             </div>
             <form className="messages-chat-compose" onSubmit={send}>
               {replyingTo && <div className="messages-reply-preview">
@@ -3990,8 +4327,8 @@ function MessagesPage({
               </div>}
               {error && <p className="form-error" role="alert">{error}</p>}
               <textarea value={draft} onChange={(event) => setDraft(event.target.value)} maxLength={2000} rows={2} placeholder="Write a message…" aria-label="Message" required />
-              <button className="messages-send-button" type="submit" aria-label="Send message" title="Send message" disabled={sending || !draft.trim()}>
-                {sending ? <span className="messages-send-loading" aria-hidden="true">…</span> : <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12 20 4.5l-4.3 15-3.1-6.1L4.5 12Z" /><path d="m12.6 13.4 4.1-4.1" /></svg>}
+              <button className="messages-send-button" type="submit" aria-label="Send message" title="Send message" disabled={sending || !draft.trim()} aria-busy={sending}>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6" /></svg>
               </button>
             </form>
           </div>}
@@ -4049,6 +4386,52 @@ function NotificationUpiReferenceForm({ bookingId, onSubmit, onCancel, isOnline 
   );
 }
 
+async function syncDevicePushSubscription({ requestPermission = false } = {}) {
+  const supported = window.isSecureContext &&
+    'Notification' in window &&
+    'PushManager' in window &&
+    'serviceWorker' in navigator;
+  if (!supported) return 'unsupported';
+
+  let permission = Notification.permission;
+  let config;
+  if (requestPermission) {
+    const permissionRequest = Notification.requestPermission();
+    const configRequest = api('/api/push/config');
+    [permission, config] = await Promise.all([permissionRequest, configRequest]);
+  } else {
+    if (permission === 'denied') return 'denied';
+    config = await api('/api/push/config');
+  }
+
+  if (permission !== 'granted') return permission === 'denied' ? 'denied' : 'available';
+  if (!config.enabled || !config.publicKey) return 'not-configured';
+
+  const registration = await navigator.serviceWorker.register('/service-worker.js');
+  let subscription = await registration.pushManager.getSubscription();
+  if (!subscription && !requestPermission) return 'available';
+  if (!subscription) {
+    const encodedKey = config.publicKey.replace(/-/g, '+').replace(/_/g, '/');
+    const applicationServerKey = Uint8Array.from(
+      atob(encodedKey.padEnd(Math.ceil(encodedKey.length / 4) * 4, '=')),
+      (character) => character.charCodeAt(0)
+    );
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey,
+    });
+  }
+
+  const currentStatus = await api(`/api/push/status?endpoint=${encodeURIComponent(subscription.endpoint)}`);
+  if (!currentStatus.subscribed) {
+    await api('/api/push/subscriptions', {
+      method: 'POST',
+      body: JSON.stringify(subscription.toJSON()),
+    });
+  }
+  return 'enabled';
+}
+
 function DevicePushSettings({ isOnline, usingOfflineSession }) {
   const [status, setStatus] = useState('checking');
   const [busy, setBusy] = useState(false);
@@ -4067,36 +4450,8 @@ function DevicePushSettings({ isOnline, usingOfflineSession }) {
       setStatus('offline');
       return;
     }
-    const permission = Notification.permission;
-    if (permission === 'denied') {
-      setStatus('denied');
-      return;
-    }
-    if (permission !== 'granted') {
-      setStatus('available');
-      return;
-    }
-
     try {
-      const config = await api('/api/push/config');
-      if (!config.enabled) {
-        setStatus('not-configured');
-        return;
-      }
-      const registration = await navigator.serviceWorker.register('/service-worker.js');
-      const subscription = await registration.pushManager.getSubscription();
-      if (!subscription) {
-        setStatus('available');
-        return;
-      }
-      const currentStatus = await api(`/api/push/status?endpoint=${encodeURIComponent(subscription.endpoint)}`);
-      if (!currentStatus.subscribed) {
-        await api('/api/push/subscriptions', {
-          method: 'POST',
-          body: JSON.stringify(subscription.toJSON()),
-        });
-      }
-      setStatus('enabled');
+      setStatus(await syncDevicePushSubscription());
     } catch (requestError) {
       setStatus('error');
       setMessage(requestError.message);
@@ -4111,37 +4466,9 @@ function DevicePushSettings({ isOnline, usingOfflineSession }) {
     setBusy(true);
     setMessage('');
     try {
-      const permissionRequest = Notification.requestPermission();
-      const configRequest = api('/api/push/config');
-      const [permission, config] = await Promise.all([permissionRequest, configRequest]);
-      if (permission !== 'granted') {
-        setStatus(permission === 'denied' ? 'denied' : 'available');
-        return;
-      }
-      if (!config.enabled || !config.publicKey) {
-        setStatus('not-configured');
-        return;
-      }
-
-      const registration = await navigator.serviceWorker.register('/service-worker.js');
-      let subscription = await registration.pushManager.getSubscription();
-      if (!subscription) {
-        const encodedKey = config.publicKey.replace(/-/g, '+').replace(/_/g, '/');
-        const applicationServerKey = Uint8Array.from(
-          atob(encodedKey.padEnd(Math.ceil(encodedKey.length / 4) * 4, '=')),
-          (character) => character.charCodeAt(0)
-        );
-        subscription = await registration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey,
-        });
-      }
-      await api('/api/push/subscriptions', {
-        method: 'POST',
-        body: JSON.stringify(subscription.toJSON()),
-      });
-      setStatus('enabled');
-      setMessage('Device notifications are on for this account on this device.');
+      const nextStatus = await syncDevicePushSubscription({ requestPermission: true });
+      setStatus(nextStatus);
+      if (nextStatus === 'enabled') setMessage('Device notifications are on for this account on this device.');
     } catch (requestError) {
       setStatus('error');
       setMessage(requestError.message || 'Could not enable device notifications.');
@@ -4199,6 +4526,123 @@ function DevicePushSettings({ isOnline, usingOfflineSession }) {
         ? <button className="button button-soft button-small" type="button" onClick={disable} disabled={busy || !isOnline}>{busy ? 'Saving…' : 'Turn off'}</button>
         : <button className="button button-primary button-small" type="button" onClick={enable} disabled={busy || !canEnable || ['checking', 'unsupported', 'denied', 'not-configured'].includes(status)}>{busy ? 'Enabling…' : status === 'error' ? 'Retry' : 'Enable'}</button>}
     </section>
+  );
+}
+
+function DevicePushPrompt({ userId, isOnline, isReady, usingOfflineSession }) {
+  const [status, setStatus] = useState('checking');
+  const [busy, setBusy] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
+  const busyRef = useRef(false);
+
+  const checkStatus = useCallback(async () => {
+    if (busyRef.current) return;
+    if (!userId || !isReady) {
+      setStatus('idle');
+      return;
+    }
+    if (!isOnline || usingOfflineSession) {
+      setStatus('offline');
+      return;
+    }
+    setStatus('checking');
+    setErrorMessage('');
+    try {
+      setStatus(await syncDevicePushSubscription());
+    } catch (requestError) {
+      setErrorMessage(requestError.message || 'Device notification status could not be checked.');
+      setStatus('error');
+    }
+  }, [isOnline, isReady, userId, usingOfflineSession]);
+
+  useEffect(() => {
+    setDismissed(false);
+    checkStatus();
+  }, [checkStatus]);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') checkStatus();
+    };
+    window.addEventListener('focus', checkStatus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', checkStatus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [checkStatus]);
+
+  const enable = async () => {
+    busyRef.current = true;
+    setBusy(true);
+    setErrorMessage('');
+    try {
+      setStatus(await syncDevicePushSubscription({ requestPermission: true }));
+    } catch (requestError) {
+      setErrorMessage(requestError.message || 'Device notifications could not be enabled.');
+      setStatus('error');
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  if (
+    !userId ||
+    !isReady ||
+    !isOnline ||
+    usingOfflineSession ||
+    dismissed ||
+    !['available', 'denied', 'unsupported', 'not-configured', 'error'].includes(status)
+  ) return null;
+
+  const content = {
+    available: {
+      title: 'Turn on SalonFlow notifications',
+      message: 'Get booking updates and important account alerts on this device. Your browser will ask you to allow notifications.',
+    },
+    denied: {
+      title: 'Notifications are blocked',
+      message: 'Allow notifications for SalonFlow in your browser or device site settings, then choose Check again.',
+    },
+    unsupported: {
+      title: 'Notifications aren’t available here',
+      message: 'Use a supported browser and a secure HTTPS connection to receive device notifications.',
+    },
+    'not-configured': {
+      title: 'Notifications aren’t ready yet',
+      message: 'Device notifications are not configured on the SalonFlow server yet. Please try again later.',
+    },
+    error: {
+      title: 'Could not check notifications',
+      message: errorMessage || 'Please check your connection and try again.',
+    },
+  }[status];
+
+  return (
+    <div className="dialog-backdrop device-push-prompt-backdrop" role="presentation" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) setDismissed(true);
+    }}>
+      <section className="auth-dialog device-push-prompt" role="dialog" aria-modal="true" aria-labelledby="device-push-prompt-title" aria-describedby="device-push-prompt-message">
+        <span className="device-push-prompt-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg>
+        </span>
+        <h2 id="device-push-prompt-title">{content.title}</h2>
+        <p id="device-push-prompt-message">{content.message}</p>
+        {status === 'denied' && <p className="device-push-prompt-help">In your browser’s site settings, change Notifications to Allow, return here, and check again.</p>}
+        {status === 'error' && <p className="device-push-prompt-help" role="status">{errorMessage}</p>}
+        <div className="device-push-prompt-actions">
+          {status === 'available' && <button className="button button-primary" type="button" onClick={enable} disabled={busy} autoFocus>
+            {busy ? 'Enabling…' : 'Enable notifications'}
+          </button>}
+          {['denied', 'error'].includes(status) && <button className="button button-primary" type="button" onClick={checkStatus} disabled={busy} autoFocus>
+            {busy ? 'Checking…' : 'Check again'}
+          </button>}
+          <button className="button button-soft" type="button" onClick={() => setDismissed(true)}>{status === 'available' ? 'Not now' : 'Close'}</button>
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -5788,8 +6232,13 @@ function App() {
     if (!sessionReady || !user?.id || user.isActive === false || usingOfflineSession) return undefined;
     let active = true;
     let flushing = false;
+    let flushRequestedAgain = false;
     const flushQueuedMessages = async () => {
-      if (!window.navigator.onLine || flushing) return;
+      if (!active || !window.navigator.onLine) return;
+      if (flushing) {
+        flushRequestedAgain = true;
+        return;
+      }
       flushing = true;
       try {
         const queuedMessages = await getQueuedMessages(user.id);
@@ -5797,9 +6246,11 @@ function App() {
           if (!active || !window.navigator.onLine) break;
           let result;
           try {
-            result = await api(`/api/messages/${queuedMessage.conversationId}`, {
+            const isNewConversation = !queuedMessage.conversationId;
+            result = await api(isNewConversation ? '/api/messages/start' : `/api/messages/${queuedMessage.conversationId}`, {
               method: 'POST',
               body: JSON.stringify({
+                ...(isNewConversation ? { recipientId: queuedMessage.recipientId } : {}),
                 message: queuedMessage.text,
                 replyToMessageId: queuedMessage.replyToMessageId || undefined,
                 clientMessageId: queuedMessage.clientMessageId,
@@ -5822,19 +6273,28 @@ function App() {
 
           if (!active) break;
           try {
-            await updateOfflineMessage(user.id, queuedMessage, result.sentMessage);
+            await updateOfflineMessage(user.id, queuedMessage, result.sentMessage, '', result.conversationId);
           } catch (storageError) {
             console.error('Could not update the saved copy of a sent offline message.', storageError);
             if (active) setError('A queued message was sent, but its saved copy could not be updated.');
           }
           await removeQueuedMessage(queuedMessage.clientMessageId);
-          window.dispatchEvent(new Event('salonflow:offline-sync-complete'));
+          window.dispatchEvent(new CustomEvent('salonflow:offline-sync-complete', {
+            detail: {
+              conversationId: result.conversationId,
+              recipientId: queuedMessage.recipientId,
+            },
+          }));
         }
       } catch (storageError) {
         console.error('Could not process the saved message queue.', storageError);
         if (active) setError('Saved messages could not be accessed for syncing.');
       } finally {
         flushing = false;
+        if (active && flushRequestedAgain) {
+          flushRequestedAgain = false;
+          window.setTimeout(flushQueuedMessages, 0);
+        }
       }
     };
 
@@ -6517,6 +6977,7 @@ function App() {
             usingOfflineSession={usingOfflineSession}
             initialConversationId={activeConversationId}
             onConversationChange={setActiveConversationId}
+            onConfirm={requestConfirmation}
             onOpenAdminChat={startAdminConversation}
             openingAdminChat={openingAdminChat}
             openingAdminChatLoader={openingAdminChatLoader}
@@ -6880,6 +7341,7 @@ function App() {
             <div id="management-dashboard-panel" className="admin-dashboard-management" role="tabpanel" aria-labelledby="management-dashboard-tab" hidden={adminDashboardTab !== 'management'}>
             <AdminManagement
               key={adminDashboardTab}
+              userId={user.id}
               customers={adminCustomers}
               salons={adminSalons}
               bookingFocus={adminBookingFocus}
@@ -6904,6 +7366,14 @@ function App() {
           </>
         )}
       </main>
+
+      {user && user.isActive !== false && <DevicePushPrompt
+        key={user.id}
+        userId={user.id}
+        isOnline={isOnline}
+        isReady={sessionReady && !bootLoaderVisible && !authOpen}
+        usingOfflineSession={usingOfflineSession}
+      />}
 
       {user?.isActive !== false && <footer className="footer">
         <div className="footer-brand-group">
