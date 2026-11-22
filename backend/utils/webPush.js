@@ -38,10 +38,14 @@ const sendPushToUsers = async (notifications, pushClient = webpush) => {
 
   await Promise.all(recipients.flatMap((notification) => {
     const userId = String(notification.userId);
+    const conversationId = String(notification.conversationId || '');
+    const url = /^[a-f\d]{24}$/i.test(conversationId)
+      ? `/?conversationId=${conversationId}#messages`
+      : '/#notifications';
     const payload = JSON.stringify({
       title: String(notification.title || 'SalonFlow update').slice(0, 120),
       body: String(notification.message || 'You have a new update.').slice(0, 180),
-      url: '/#notifications',
+      url,
       tag: `salonflow-${String(notification.id || notification._id || notification.bookingId || `${userId}-${Date.now()}`).slice(0, 100)}`,
     });
     return (subscriptionsByUser.get(userId) || []).map(async (subscription) => {

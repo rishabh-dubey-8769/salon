@@ -20,7 +20,7 @@ const createResponse = () => ({
   },
 });
 
-test('global account block sends a notification but a salon-only block does not', async () => {
+test('global and newly applied salon blocks notify the affected customer', async () => {
   const originals = {
     userFindById: User.findById,
     userFindOne: User.findOne,
@@ -80,8 +80,12 @@ test('global account block sends a notification but a salon-only block does not'
     assert.equal(createdNotifications.length, 1);
 
     User.findOne = () => ({ select: async () => ({ _id: userId }) });
-    Salon.findOne = async () => ({ _id: salonId });
-    Salon.updateOne = async () => ({ acknowledged: true });
+    Salon.findOne = async () => ({ _id: salonId, name: 'Test Salon' });
+    let salonBlockUpdates = 0;
+    Salon.updateOne = async () => ({
+      acknowledged: true,
+      modifiedCount: salonBlockUpdates++ === 0 ? 1 : 0,
+    });
     const salonBlockResponse = createResponse();
     await setCustomerBlock({
       params: { id: salonId.toString(), customerId: userId.toString() },
@@ -91,7 +95,18 @@ test('global account block sends a notification but a salon-only block does not'
 
     assert.equal(forwardedError, undefined);
     assert.equal(salonBlockResponse.statusCode, 200);
-    assert.equal(createdNotifications.length, 1);
+    assert.equal(createdNotifications.length, 2);
+    assert.equal(createdNotifications[1].userId, userId);
+    assert.equal(createdNotifications[1].type, 'salon_customer_blocked');
+    assert.match(createdNotifications[1].message, /Test Salon/);
+
+    await setCustomerBlock({
+      params: { id: salonId.toString(), customerId: userId.toString() },
+      user: { id: adminId.toString() },
+      body: { blocked: true },
+    }, createResponse(), (error) => { forwardedError = error; });
+    assert.equal(forwardedError, undefined);
+    assert.equal(createdNotifications.length, 2);
   } finally {
     User.findById = originals.userFindById;
     User.findOne = originals.userFindOne;

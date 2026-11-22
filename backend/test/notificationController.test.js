@@ -10,6 +10,7 @@ const {
   getNotificationPosition,
   getUnreadNotificationCount,
   sendAdminBroadcastNotification,
+  getRecentAdminBroadcasts,
 } = require('../controllers/notificationController');
 
 const createResponse = () => ({
@@ -220,6 +221,8 @@ test('customer notification reads return only the six newest records and delete 
 test('admin broadcasts create unread notifications only for the selected roles', async () => {
   const originals = {
     find: User.find,
+    findById: User.findById,
+    findOneAndUpdate: User.findOneAndUpdate,
     insertMany: Notification.insertMany,
     notificationFind: Notification.find,
   };
@@ -228,6 +231,8 @@ test('admin broadcasts create unread notifications only for the selected roles',
     { _id: new mongoose.Types.ObjectId(), role: 'user' },
   ];
   const inserts = [];
+  const savedBroadcasts = [];
+  const historySliceLimits = [];
   let recipientQuery;
   User.find = (query) => {
     recipientQuery = query;
@@ -246,8 +251,26 @@ test('admin broadcasts create unread notifications only for the selected roles',
     select() { return this; },
     lean: async () => [],
   });
+  User.findOneAndUpdate = (_filter, update) => {
+    const historyUpdate = update.$push.adminBroadcastHistory;
+    historySliceLimits.push(historyUpdate.$slice);
+    savedBroadcasts.push({
+      _id: new mongoose.Types.ObjectId(),
+      ...historyUpdate.$each[0],
+    });
+    savedBroadcasts.sort((first, second) =>
+      new Date(second.sentAt).getTime() - new Date(first.sentAt).getTime() ||
+      String(second._id).localeCompare(String(first._id))
+    );
+    savedBroadcasts.splice(5);
+    return {
+      select() { return this; },
+      lean: async () => ({ adminBroadcastHistory: [...savedBroadcasts] }),
+    };
+  };
 
   try {
+    const adminId = new mongoose.Types.ObjectId();
     const response = {
       statusCode: 200,
       status(code) {
@@ -261,6 +284,7 @@ test('admin broadcasts create unread notifications only for the selected roles',
     };
     let forwardedError;
     await sendAdminBroadcastNotification({
+      user: { _id: adminId },
       body: { audience: 'customers', message: '  Service update  ' },
     }, response, (error) => { forwardedError = error; });
 
@@ -273,6 +297,9 @@ test('admin broadcasts create unread notifications only for the selected roles',
     assert.equal(inserts[0].documents[0].message, 'Service update');
     assert.equal(inserts[0].documents[0].title, 'Message from SalonFlow admin');
     assert.equal(Object.hasOwn(inserts[0].documents[0], 'bookingId'), false);
+    assert.equal(response.body.recentBroadcasts.length, 1);
+    assert.equal(response.body.recentBroadcasts[0].message, 'Service update');
+    assert.equal(historySliceLimits[0], 5);
 
     const invalidResponse = {
       status(code) {
@@ -285,6 +312,7 @@ test('admin broadcasts create unread notifications only for the selected roles',
       },
     };
     await sendAdminBroadcastNotification({
+      user: { _id: adminId },
       body: { audience: 'admins', message: 'Not allowed' },
     }, invalidResponse, (error) => { forwardedError = error; });
     assert.equal(invalidResponse.statusCode, 400);
@@ -292,13 +320,39 @@ test('admin broadcasts create unread notifications only for the selected roles',
     assert.equal(inserts.length, 1);
 
     await sendAdminBroadcastNotification({
+      user: { _id: adminId },
       body: { audience: 'both', message: 'Shared update' },
     }, createResponse(), (error) => { forwardedError = error; });
     assert.equal(forwardedError, undefined);
     assert.deepEqual(recipientQuery.role.$in, ['user', 'owner']);
     assert.equal(inserts.length, 2);
+
+    for (let index = 0; index < 5; index += 1) {
+      await sendAdminBroadcastNotification({
+        user: { _id: adminId },
+        body: { audience: 'both', message: `Later update ${index}` },
+      }, createResponse(), (error) => { forwardedError = error; });
+      assert.equal(forwardedError, undefined);
+    }
+    assert.equal(savedBroadcasts.length, 5);
+
+    User.findById = () => ({
+      select() {
+        return {
+          lean: async () => ({ adminBroadcastHistory: [...savedBroadcasts].reverse() }),
+        };
+      },
+    });
+    const latestResponse = createResponse();
+    await getRecentAdminBroadcasts({ user: { _id: adminId } }, latestResponse, (error) => { forwardedError = error; });
+    assert.equal(forwardedError, undefined);
+    assert.equal(latestResponse.body.broadcasts.length, 5);
+    assert.equal(latestResponse.body.broadcasts[0].message, 'Later update 4');
+    assert.equal(latestResponse.body.broadcasts[4].message, 'Later update 0');
   } finally {
     User.find = originals.find;
+    User.findById = originals.findById;
+    User.findOneAndUpdate = originals.findOneAndUpdate;
     Notification.insertMany = originals.insertMany;
     Notification.find = originals.notificationFind;
   }

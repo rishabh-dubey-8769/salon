@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
 const { sortQueue } = require('../utils/queue');
 const distanceKm = require('../utils/distance');
 const { asCsv, getPeriodBounds } = require('../utils/report');
@@ -20,6 +21,7 @@ const Booking = require('../models/booking');
 const Notification = require('../models/notification');
 const Salon = require('../models/salon');
 const { createUpiPaymentDetails, getUpiAdvanceAmount } = require('../utils/upiPayment');
+const { updateManagedBookingStatus } = require('../controllers/adminController');
 const {
   cancelMyBooking,
   getBookingHistory,
@@ -178,15 +180,19 @@ test('rejection feedback is saved once against the hashed email token', async ()
 });
 
 test('salon owners can reject a waiting booking with a saved reason without changing payment fields', async () => {
-  const originalBookingFindById = Booking.findById;
-  const originalBookingFindOneAndUpdate = Booking.findOneAndUpdate;
-  const originalBookingFind = Booking.find;
-  const originalSalonFindOne = Salon.findOne;
-  const originalUserFindById = User.findById;
-  const originalUserUpdateOne = User.updateOne;
+  const originals = {
+    bookingFindById: Booking.findById,
+    bookingFindOneAndUpdate: Booking.findOneAndUpdate,
+    bookingFind: Booking.find,
+    salonFindOne: Salon.findOne,
+    userFindById: User.findById,
+    userUpdateOne: User.updateOne,
+    notificationUpdateOne: Notification.updateOne,
+  };
   const bookingId = '507f1f77bcf86cd799439011';
   let bookingUpdate;
   let slotUpdate;
+  let notificationUpdate;
   Booking.findById = async () => ({
     _id: bookingId,
     id: bookingId,
@@ -203,6 +209,7 @@ test('salon owners can reject a waiting booking with a saved reason without chan
     return {
       _id: bookingId,
       id: bookingId,
+      userId: 'customer-id',
       status: 'rejected',
       rejectionReason: update.$set.rejectionReason,
     };
@@ -215,6 +222,10 @@ test('salon owners can reject a waiting booking with a saved reason without chan
   User.findById = () => ({ select: async () => null });
   User.updateOne = async (filter, update) => {
     slotUpdate = { filter, update };
+  };
+  Notification.updateOne = async (filter, update) => {
+    notificationUpdate = { filter, update };
+    return { upsertedCount: 0 };
   };
   const response = {
     statusCode: 200,
@@ -235,13 +246,150 @@ test('salon owners can reject a waiting booking with a saved reason without chan
     assert.equal(slotUpdate.update.$inc.activeBookingCount, -1);
     assert.equal(slotUpdate.update.$inc.walletCredits, 2);
     assert.equal(response.body.emailSent, false);
+    assert.equal(notificationUpdate.filter.type, 'booking_rejected');
+    assert.match(notificationUpdate.update.$setOnInsert.message, /Customer did not arrive/);
   } finally {
-    Booking.findById = originalBookingFindById;
-    Booking.findOneAndUpdate = originalBookingFindOneAndUpdate;
-    Booking.find = originalBookingFind;
-    Salon.findOne = originalSalonFindOne;
-    User.findById = originalUserFindById;
-    User.updateOne = originalUserUpdateOne;
+    Booking.findById = originals.bookingFindById;
+    Booking.findOneAndUpdate = originals.bookingFindOneAndUpdate;
+    Booking.find = originals.bookingFind;
+    Salon.findOne = originals.salonFindOne;
+    User.findById = originals.userFindById;
+    User.updateOne = originals.userUpdateOne;
+    Notification.updateOne = originals.notificationUpdateOne;
+  }
+});
+
+test('completed owner queue services create a customer notification', async () => {
+  const originals = {
+    bookingFindById: Booking.findById,
+    bookingFindOneAndUpdate: Booking.findOneAndUpdate,
+    bookingFind: Booking.find,
+    salonFindOne: Salon.findOne,
+    userUpdateOne: User.updateOne,
+    notificationUpdateOne: Notification.updateOne,
+  };
+  const bookingId = new mongoose.Types.ObjectId();
+  const salonId = new mongoose.Types.ObjectId();
+  const customerId = new mongoose.Types.ObjectId();
+  let notificationUpdate;
+  Booking.findById = async () => ({
+    _id: bookingId,
+    id: bookingId.toString(),
+    salonId,
+    userId: customerId,
+    status: 'in_service',
+    services: [{ name: 'Haircut', price: 250, durationMinutes: 30 }],
+    total: 250,
+  });
+  Booking.findOneAndUpdate = async (_filter, update) => ({
+    _id: bookingId,
+    id: bookingId.toString(),
+    salonId,
+    userId: customerId,
+    status: update.$set.status,
+    services: [{ name: 'Haircut', price: 250, durationMinutes: 30 }],
+    total: 250,
+  });
+  Booking.find = () => ({
+    populate() { return this; },
+    lean: async () => [],
+  });
+  Salon.findOne = async () => ({ _id: salonId, name: 'Test Salon' });
+  User.updateOne = async () => ({ modifiedCount: 1 });
+  Notification.updateOne = async (filter, update) => {
+    notificationUpdate = { filter, update };
+    return { upsertedCount: 0 };
+  };
+
+  try {
+    const response = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this; },
+      json(body) { this.body = body; return this; },
+    };
+    await updateQueueBooking({
+      params: { id: bookingId.toString() },
+      body: { status: 'completed' },
+      user: { id: 'owner-id' },
+    }, response, (error) => { throw error; });
+
+    assert.equal(response.body.booking.status, 'completed');
+    assert.equal(notificationUpdate.filter.userId, customerId);
+    assert.equal(notificationUpdate.filter.type, 'booking_completed');
+    assert.match(notificationUpdate.update.$setOnInsert.message, /Test Salon/);
+  } finally {
+    Booking.findById = originals.bookingFindById;
+    Booking.findOneAndUpdate = originals.bookingFindOneAndUpdate;
+    Booking.find = originals.bookingFind;
+    Salon.findOne = originals.salonFindOne;
+    User.updateOne = originals.userUpdateOne;
+    Notification.updateOne = originals.notificationUpdateOne;
+  }
+});
+
+test('completed admin-managed services create a customer notification', async () => {
+  const originals = {
+    bookingFindById: Booking.findById,
+    bookingFindOneAndUpdate: Booking.findOneAndUpdate,
+    bookingFind: Booking.find,
+    userUpdateOne: User.updateOne,
+    notificationUpdateOne: Notification.updateOne,
+  };
+  const bookingId = new mongoose.Types.ObjectId();
+  const salonId = new mongoose.Types.ObjectId();
+  const customerId = new mongoose.Types.ObjectId();
+  let notificationUpdate;
+  Booking.findById = async () => ({
+    _id: bookingId,
+    id: bookingId.toString(),
+    salonId,
+    userId: customerId,
+    salonSnapshot: { name: 'Test Salon' },
+    status: 'in_service',
+    services: [{ name: 'Haircut', price: 250, durationMinutes: 30 }],
+    total: 250,
+  });
+  Booking.findOneAndUpdate = async (_filter, update) => ({
+    _id: bookingId,
+    id: bookingId.toString(),
+    salonId,
+    userId: customerId,
+    salonSnapshot: { name: 'Test Salon' },
+    status: update.$set.status,
+    services: [{ name: 'Haircut', price: 250, durationMinutes: 30 }],
+    total: 250,
+  });
+  Booking.find = () => ({
+    populate() { return this; },
+    lean: async () => [],
+  });
+  User.updateOne = async () => ({ modifiedCount: 1 });
+  Notification.updateOne = async (filter, update) => {
+    notificationUpdate = { filter, update };
+    return { upsertedCount: 0 };
+  };
+
+  try {
+    const response = {
+      statusCode: 200,
+      json(body) { this.body = body; return this; },
+    };
+    await updateManagedBookingStatus({
+      params: { id: bookingId.toString() },
+      body: { status: 'completed' },
+      user: { role: 'admin' },
+    }, response, (error) => { throw error; });
+
+    assert.equal(response.body.booking.status, 'completed');
+    assert.equal(notificationUpdate.filter.userId, customerId);
+    assert.equal(notificationUpdate.filter.type, 'booking_completed');
+    assert.match(notificationUpdate.update.$setOnInsert.message, /Test Salon/);
+  } finally {
+    Booking.findById = originals.bookingFindById;
+    Booking.findOneAndUpdate = originals.bookingFindOneAndUpdate;
+    Booking.find = originals.bookingFind;
+    User.updateOne = originals.userUpdateOne;
+    Notification.updateOne = originals.notificationUpdateOne;
   }
 });
 

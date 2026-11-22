@@ -4,11 +4,13 @@ const mongoose = require('mongoose');
 const Conversation = require('../models/conversation');
 const Salon = require('../models/salon');
 const User = require('../models/user');
+const webPush = require('../utils/webPush');
 const {
   getConversation,
   getInbox,
   getUnreadMessages,
   listRecipients,
+  startConversation,
   sendConversationMessage,
 } = require('../controllers/messageController');
 
@@ -432,10 +434,12 @@ test('sending a chat message keeps only the latest ten messages', async () => {
   const originalFindOne = Conversation.findOne;
   const originalFindOneAndUpdate = Conversation.findOneAndUpdate;
   const originalUserFindOne = User.findOne;
+  const originalSendPushToUsers = webPush.sendPushToUsers;
   const senderId = new mongoose.Types.ObjectId();
   const recipientId = new mongoose.Types.ObjectId();
   const conversationId = new mongoose.Types.ObjectId();
   const messageId = new mongoose.Types.ObjectId();
+  const pushes = [];
   let updateFilter;
   let update;
 
@@ -458,6 +462,7 @@ test('sending a chat message keeps only the latest ten messages', async () => {
   User.findOne = () => ({
     select: async () => ({ _id: recipientId, isActive: true, role: 'owner' }),
   });
+  webPush.sendPushToUsers = async (notifications) => { pushes.push(notifications); };
   const response = createResponse();
 
   try {
@@ -473,10 +478,61 @@ test('sending a chat message keeps only the latest ten messages', async () => {
     assert.equal(response.body.sentMessage.text, 'Hello');
     assert.deepEqual(updateFilter.participantIds.$all, [senderId, recipientId]);
     assert.equal(update.$push.messages.$slice, -10);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(pushes.length, 1);
+    assert.equal(pushes[0][0].conversationId, conversationId.toString());
   } finally {
     Conversation.findOne = originalFindOne;
     Conversation.findOneAndUpdate = originalFindOneAndUpdate;
     User.findOne = originalUserFindOne;
+    webPush.sendPushToUsers = originalSendPushToUsers;
+  }
+});
+
+test('starting a chat sends a privacy-safe device push to the recipient', async () => {
+  const originals = {
+    findOneAndUpdate: Conversation.findOneAndUpdate,
+    userFindOne: User.findOne,
+    sendPushToUsers: webPush.sendPushToUsers,
+  };
+  const senderId = new mongoose.Types.ObjectId();
+  const recipientId = new mongoose.Types.ObjectId();
+  const conversationId = new mongoose.Types.ObjectId();
+  const messageId = new mongoose.Types.ObjectId();
+  const pushes = [];
+  Conversation.findOneAndUpdate = async (_filter, update) => {
+    if (update.$setOnInsert) {
+      return { _id: conversationId, messages: [] };
+    }
+    return {
+      _id: conversationId,
+      messages: [{ ...update.$push.messages.$each[0], _id: messageId }],
+    };
+  };
+  User.findOne = () => ({
+    select: async () => ({ _id: recipientId, isActive: true, role: 'owner' }),
+  });
+  webPush.sendPushToUsers = async (notifications) => { pushes.push(notifications); };
+
+  try {
+    const response = createResponse();
+    await startConversation({
+      body: { recipientId: recipientId.toString(), message: 'A private message body.' },
+      user: { _id: senderId, name: 'Customer One', role: 'user', isActive: true },
+    }, response, (error) => { throw error; });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(response.statusCode, 201);
+    assert.equal(pushes.length, 1);
+    assert.equal(pushes[0][0].userId, recipientId);
+    assert.equal(pushes[0][0].conversationId, conversationId.toString());
+    assert.equal(pushes[0][0].title, 'New message from Customer One');
+    assert.equal(pushes[0][0].message, 'Open SalonFlow to read this message.');
+    assert.equal(pushes[0][0].message.includes('private message body'), false);
+  } finally {
+    Conversation.findOneAndUpdate = originals.findOneAndUpdate;
+    User.findOne = originals.userFindOne;
+    webPush.sendPushToUsers = originals.sendPushToUsers;
   }
 });
 
@@ -485,6 +541,7 @@ test('retrying a queued message returns the existing message instead of appendin
     findOne: Conversation.findOne,
     findOneAndUpdate: Conversation.findOneAndUpdate,
     userFindById: User.findById,
+    sendPushToUsers: webPush.sendPushToUsers,
   };
   const senderId = new mongoose.Types.ObjectId();
   const recipientId = new mongoose.Types.ObjectId();
@@ -512,6 +569,8 @@ test('retrying a queued message returns the existing message instead of appendin
   User.findById = () => ({
     select: async () => ({ _id: recipientId, isActive: true, role: 'owner' }),
   });
+  let pushCount = 0;
+  webPush.sendPushToUsers = async () => { pushCount += 1; };
 
   try {
     const response = createResponse();
@@ -525,10 +584,13 @@ test('retrying a queued message returns the existing message instead of appendin
     assert.equal(response.body.sentMessage.id, messageId.toString());
     assert.equal(response.body.sentMessage.clientMessageId, 'offline-retry-1');
     assert.equal(updateCount, 0);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(pushCount, 0);
   } finally {
     Conversation.findOne = originals.findOne;
     Conversation.findOneAndUpdate = originals.findOneAndUpdate;
     User.findById = originals.userFindById;
+    webPush.sendPushToUsers = originals.sendPushToUsers;
   }
 });
 

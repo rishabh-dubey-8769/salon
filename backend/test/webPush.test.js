@@ -130,8 +130,19 @@ test('push deliveries target subscribed accounts and avoid embedding booking det
     assert.equal(deliveries.length, 1);
     assert.equal(deliveries[0].payload.title, 'Booking confirmed');
     assert.equal(deliveries[0].payload.body, 'Your booking is confirmed.');
+    assert.equal(deliveries[0].payload.url, '/#notifications');
     assert.equal(Object.hasOwn(deliveries[0].payload, 'details'), false);
     assert.equal(deliveries[0].options.TTL, 3600);
+
+    await sendPushToUsers([{
+      userId: 'customer-1',
+      id: 'message-1',
+      conversationId: '507f1f77bcf86cd799439011',
+      title: 'New message from Salon Owner',
+      message: 'Open SalonFlow to read this message.',
+    }], pushClient);
+    assert.equal(deliveries[1].payload.url, '/?conversationId=507f1f77bcf86cd799439011#messages');
+    assert.equal(deliveries[1].payload.body, 'Open SalonFlow to read this message.');
   } finally {
     process.env.PUSH_VAPID_PUBLIC_KEY = originals.publicKey;
     process.env.PUSH_VAPID_PRIVATE_KEY = originals.privateKey;
