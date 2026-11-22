@@ -23,6 +23,39 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('push', (event) => {
+  let payload = {};
+  try {
+    payload = event.data ? event.data.json() : {};
+  } catch (error) {
+    console.error('Could not read a SalonFlow push notification.', error);
+  }
+
+  const title = typeof payload.title === 'string' ? payload.title : 'SalonFlow update';
+  const options = {
+    body: typeof payload.body === 'string' ? payload.body : 'You have a new update.',
+    icon: '/icons/salonflow-logo-192.png',
+    badge: '/icons/salonflow-logo-32.png',
+    tag: typeof payload.tag === 'string' ? payload.tag : 'salonflow-update',
+    data: { url: typeof payload.url === 'string' && payload.url.startsWith('/') && !payload.url.startsWith('//') ? payload.url : '/#notifications' },
+  };
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = new URL(event.notification.data?.url || '/#notifications', self.location.origin).href;
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      const matchingClient = clients.find((client) => new URL(client.url).origin === self.location.origin);
+      if (matchingClient) {
+        return matchingClient.navigate(targetUrl).then(() => matchingClient.focus());
+      }
+      return self.clients.openWindow(targetUrl);
+    })
+  );
+});
+
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = new URL(request.url);

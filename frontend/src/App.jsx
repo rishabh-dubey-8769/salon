@@ -3882,6 +3882,159 @@ function NotificationUpiReferenceForm({ bookingId, onSubmit, onCancel, isOnline 
   );
 }
 
+function DevicePushSettings({ isOnline, usingOfflineSession }) {
+  const [status, setStatus] = useState('checking');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const supported = window.isSecureContext &&
+    'Notification' in window &&
+    'PushManager' in window &&
+    'serviceWorker' in navigator;
+
+  const registerExistingSubscription = useCallback(async () => {
+    if (!supported) {
+      setStatus('unsupported');
+      return;
+    }
+    if (!isOnline || usingOfflineSession) {
+      setStatus('offline');
+      return;
+    }
+    const permission = Notification.permission;
+    if (permission === 'denied') {
+      setStatus('denied');
+      return;
+    }
+    if (permission !== 'granted') {
+      setStatus('available');
+      return;
+    }
+
+    try {
+      const config = await api('/api/push/config');
+      if (!config.enabled) {
+        setStatus('not-configured');
+        return;
+      }
+      const registration = await navigator.serviceWorker.register('/service-worker.js');
+      const subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        setStatus('available');
+        return;
+      }
+      const currentStatus = await api(`/api/push/status?endpoint=${encodeURIComponent(subscription.endpoint)}`);
+      if (!currentStatus.subscribed) {
+        await api('/api/push/subscriptions', {
+          method: 'POST',
+          body: JSON.stringify(subscription.toJSON()),
+        });
+      }
+      setStatus('enabled');
+    } catch (requestError) {
+      setStatus('error');
+      setMessage(requestError.message);
+    }
+  }, [isOnline, supported, usingOfflineSession]);
+
+  useEffect(() => {
+    registerExistingSubscription();
+  }, [registerExistingSubscription]);
+
+  const enable = async () => {
+    setBusy(true);
+    setMessage('');
+    try {
+      const permissionRequest = Notification.requestPermission();
+      const configRequest = api('/api/push/config');
+      const [permission, config] = await Promise.all([permissionRequest, configRequest]);
+      if (permission !== 'granted') {
+        setStatus(permission === 'denied' ? 'denied' : 'available');
+        return;
+      }
+      if (!config.enabled || !config.publicKey) {
+        setStatus('not-configured');
+        return;
+      }
+
+      const registration = await navigator.serviceWorker.register('/service-worker.js');
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        const encodedKey = config.publicKey.replace(/-/g, '+').replace(/_/g, '/');
+        const applicationServerKey = Uint8Array.from(
+          atob(encodedKey.padEnd(Math.ceil(encodedKey.length / 4) * 4, '=')),
+          (character) => character.charCodeAt(0)
+        );
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey,
+        });
+      }
+      await api('/api/push/subscriptions', {
+        method: 'POST',
+        body: JSON.stringify(subscription.toJSON()),
+      });
+      setStatus('enabled');
+      setMessage('Device notifications are on for this account on this device.');
+    } catch (requestError) {
+      setStatus('error');
+      setMessage(requestError.message || 'Could not enable device notifications.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disable = async () => {
+    setBusy(true);
+    setMessage('');
+    try {
+      const registration = await navigator.serviceWorker.getRegistration('/');
+      const subscription = await registration?.pushManager.getSubscription();
+      if (subscription) {
+        await api('/api/push/subscriptions', {
+          method: 'DELETE',
+          body: JSON.stringify({ endpoint: subscription.endpoint }),
+        });
+        await subscription.unsubscribe();
+      }
+      setStatus('available');
+      setMessage('Device notifications are off on this device.');
+    } catch (requestError) {
+      setStatus('error');
+      setMessage(requestError.message || 'Could not disable device notifications.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copy = {
+    checking: ['Checking device support…', 'muted'],
+    enabled: ['Device notifications are enabled on this device.', 'push-enabled'],
+    available: ['Get new account alerts as device notifications.', 'muted'],
+    offline: ['Reconnect to manage device notifications.', 'muted'],
+    unsupported: ['This browser or connection does not support web push. Use HTTPS and a supported browser.', 'muted'],
+    denied: ['Notifications are blocked in browser settings. Allow them for SalonFlow there, then try again.', 'form-error'],
+    'not-configured': ['The server needs its free VAPID push keys configured before devices can subscribe.', 'form-error'],
+    error: [message || 'Device notification settings could not be loaded.', 'form-error'],
+  }[status];
+  const canEnable = ['available', 'offline', 'error'].includes(status) && isOnline && !usingOfflineSession;
+
+  return (
+    <section className="device-push-panel" aria-label="Device notification settings">
+      <span className="device-push-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg>
+      </span>
+      <div className="device-push-copy">
+        <strong>Device notifications</strong>
+        <p className={copy[1]} role={['form-error', 'push-enabled'].includes(copy[1]) ? 'status' : undefined}>{copy[0]}</p>
+        {message && status !== 'error' && <small role="status">{message}</small>}
+      </div>
+      {status === 'enabled'
+        ? <button className="button button-soft button-small" type="button" onClick={disable} disabled={busy || !isOnline}>{busy ? 'Saving…' : 'Turn off'}</button>
+        : <button className="button button-primary button-small" type="button" onClick={enable} disabled={busy || !canEnable || ['checking', 'unsupported', 'denied', 'not-configured'].includes(status)}>{busy ? 'Enabling…' : status === 'error' ? 'Retry' : 'Enable'}</button>}
+    </section>
+  );
+}
+
 function NotificationsPage({
   userId,
   usingOfflineSession = false,
@@ -4084,6 +4237,7 @@ function NotificationsPage({
   return (
     <section className="notifications-page">
       <div className="messages-page-heading"><div><span className="eyebrow">Account updates</span><h1>Notifications</h1></div>{unreadCount > 0 && <button className="button button-soft button-small" type="button" onClick={markAllRead} disabled={!isOnline}>Mark all read</button>}</div>
+      <DevicePushSettings isOnline={isOnline} usingOfflineSession={usingOfflineSession} />
       {isAdmin && <div className="notification-tabs" role="tablist" aria-label="Notification lists">
         <button type="button" role="tab" aria-selected={view === 'all'} className={view === 'all' ? 'active' : ''} onClick={() => changeView('all')}>All notifications</button>
         <button type="button" role="tab" aria-selected={view === 'starred'} className={view === 'starred' ? 'active' : ''} onClick={() => changeView('starred')}><span aria-hidden="true">★</span> Starred</button>
@@ -4394,6 +4548,189 @@ function SalonQrDialog({ salon, onClose }) {
   );
 }
 
+function OwnerCalendarDialog({ salonId, salonName, onClose }) {
+  const [visibleMonth, setVisibleMonth] = useState(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
+  const [selectedDate, setSelectedDate] = useState(() => getLocalDateString());
+  const [bookings, setBookings] = useState([]);
+  const [viewMode, setViewMode] = useState('month');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const requestIdRef = useRef(0);
+  const closeButtonRef = useRef(null);
+  const monthKey = `${visibleMonth.getFullYear()}-${String(visibleMonth.getMonth() + 1).padStart(2, '0')}`;
+
+  useEffect(() => {
+    const previousOverflow = document.body.style.overflow;
+    const previouslyFocused = document.activeElement;
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.body.style.overflow = 'hidden';
+    closeButtonRef.current?.focus();
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+      if (previouslyFocused instanceof HTMLElement && previouslyFocused.isConnected) previouslyFocused.focus();
+    };
+  }, [onClose]);
+
+  useEffect(() => {
+    const requestId = ++requestIdRef.current;
+    setLoading(true);
+    setError('');
+    setBookings([]);
+    setSelectedDate((current) => current.startsWith(`${monthKey}-`) ? current : `${monthKey}-01`);
+    api(`/api/bookings/owner/${encodeURIComponent(salonId)}/calendar?month=${encodeURIComponent(monthKey)}`)
+      .then((result) => {
+        if (requestId !== requestIdRef.current) return;
+        const monthBookings = Array.isArray(result.bookings) ? result.bookings : [];
+        setBookings(monthBookings);
+        setSelectedDate((current) => current.startsWith(`${monthKey}-`)
+          ? current
+          : monthBookings[0]?.appointmentDate || `${monthKey}-01`);
+      })
+      .catch((requestError) => {
+        if (requestId === requestIdRef.current) setError(requestError.message);
+      })
+      .finally(() => {
+        if (requestId === requestIdRef.current) setLoading(false);
+      });
+    return () => { requestIdRef.current += 1; };
+  }, [monthKey, salonId]);
+
+  const filteredBookings = useMemo(() => {
+    const searchValue = searchTerm.trim().toLocaleLowerCase();
+    if (!searchValue) return bookings;
+    return bookings.filter((booking) => (
+      [booking.customerName, ...(booking.services || []).map((service) => service.name)]
+        .join(' ')
+        .toLocaleLowerCase()
+        .includes(searchValue)
+    ));
+  }, [bookings, searchTerm]);
+  const bookingsByDate = useMemo(() => {
+    const grouped = new Map();
+    for (const booking of filteredBookings) {
+      const current = grouped.get(booking.appointmentDate) || [];
+      current.push(booking);
+      grouped.set(booking.appointmentDate, current);
+    }
+    return grouped;
+  }, [filteredBookings]);
+  const selectedBookings = bookingsByDate.get(selectedDate) || [];
+  const agendaDates = [...new Set(filteredBookings.map((booking) => booking.appointmentDate))].sort();
+  const year = visibleMonth.getFullYear();
+  const month = visibleMonth.getMonth();
+  const todayDate = getLocalDateString();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const leadingDays = (new Date(year, month, 1).getDay() + 6) % 7;
+  const calendarCellCount = Math.ceil((leadingDays + daysInMonth) / 7) * 7;
+  const years = Array.from({ length: 31 }, (_, index) => year - 15 + index);
+  const monthLabel = visibleMonth.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+
+  const changeMonth = (amount) => setVisibleMonth((current) => new Date(current.getFullYear(), current.getMonth() + amount, 1));
+  const changeMonthPart = (field, value) => {
+    setVisibleMonth((current) => new Date(
+      field === 'year' ? Number(value) : current.getFullYear(),
+      field === 'month' ? Number(value) : current.getMonth(),
+      1
+    ));
+  };
+  const showToday = () => {
+    const today = new Date();
+    setVisibleMonth(new Date(today.getFullYear(), today.getMonth(), 1));
+    setSelectedDate(getLocalDateString(today));
+  };
+  const renderBooking = (booking, showDate = false) => {
+    const createdAt = new Date(booking.createdAt);
+    return <article className="owner-calendar-booking" key={booking.id}>
+      {showDate
+        ? <span className="owner-calendar-date-chip">{new Date(`${booking.appointmentDate}T00:00:00`).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' })}</span>
+        : <span className="owner-calendar-queue-number">#{booking.queueSequence}</span>}
+      <div className="owner-calendar-booking-info">
+        <strong>{booking.customerName}</strong>
+        <span>{(booking.services || []).map((service) => service.name).join(' · ') || 'Service not listed'}</span>
+        <small>{showDate ? `Queue #${booking.queueSequence} · ` : ''}Booking placed {Number.isNaN(createdAt.getTime()) ? '' : createdAt.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</small>
+      </div>
+      <span className={`owner-calendar-status ${booking.status === 'in_service' ? 'is-in-service' : ''}`}>{booking.status === 'in_service' ? 'In service' : 'Confirmed'}</span>
+    </article>;
+  };
+
+  return (
+    <div className="owner-calendar-backdrop" role="presentation" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onClose();
+    }}>
+      <section className="owner-calendar-dialog" role="dialog" aria-modal="true" aria-labelledby="owner-calendar-title">
+        <header className="owner-calendar-header">
+          <div><span className="eyebrow">Salon planner</span><h2 id="owner-calendar-title">{salonName} calendar</h2></div>
+          <button ref={closeButtonRef} className="icon-button close-control owner-calendar-close" type="button" onClick={onClose} aria-label="Close booking calendar">×</button>
+        </header>
+        <div className="owner-calendar-controls">
+          <button className="owner-calendar-today" type="button" onClick={showToday}>Today</button>
+          <button className="owner-calendar-arrow" type="button" onClick={() => changeMonth(-1)} aria-label="Previous month">‹</button>
+          <label className="owner-calendar-month-select"><span className="sr-only">Month</span><select value={month} onChange={(event) => changeMonthPart('month', event.target.value)}>{Array.from({ length: 12 }, (_, index) => <option value={index} key={index}>{new Date(2000, index, 1).toLocaleDateString(undefined, { month: 'long' })}</option>)}</select></label>
+          <label className="owner-calendar-year-select"><span className="sr-only">Year</span><select value={year} onChange={(event) => changeMonthPart('year', event.target.value)}>{years.map((optionYear) => <option value={optionYear} key={optionYear}>{optionYear}</option>)}</select></label>
+          <button className="owner-calendar-arrow" type="button" onClick={() => changeMonth(1)} aria-label="Next month">›</button>
+        </div>
+        <div className="owner-calendar-toolbar">
+          <div className="owner-calendar-view-toggle" role="group" aria-label="Calendar view">
+            <button type="button" className={viewMode === 'month' ? 'active' : ''} aria-pressed={viewMode === 'month'} onClick={() => setViewMode('month')}>Month</button>
+            <button type="button" className={viewMode === 'agenda' ? 'active' : ''} aria-pressed={viewMode === 'agenda'} onClick={() => setViewMode('agenda')}>Agenda</button>
+          </div>
+          <label className="owner-calendar-search"><span className="sr-only">Search customers or services</span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.5 4.5" /></svg><input value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} placeholder="Find customer or service" />{searchTerm && <button className="owner-calendar-search-clear" type="button" onClick={() => setSearchTerm('')} aria-label="Clear calendar search" title="Clear search">×</button>}</label>
+        </div>
+        {viewMode === 'month' && <><div className="owner-calendar-weekdays" aria-hidden="true">{['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((day) => <span key={day}>{day}</span>)}</div>
+        <div className="owner-calendar-grid" role="grid" aria-label={monthLabel}>
+          {Array.from({ length: calendarCellCount }, (_, index) => {
+            const day = index - leadingDays + 1;
+            if (day < 1 || day > daysInMonth) return <span className="owner-calendar-empty" role="gridcell" key={`empty-${index}`} />;
+            const date = `${monthKey}-${String(day).padStart(2, '0')}`;
+            const count = bookingsByDate.get(date)?.length || 0;
+            return <button
+              className={`owner-calendar-day ${date === selectedDate ? 'is-selected' : ''} ${date === todayDate ? 'is-today' : ''} ${count ? 'has-bookings' : ''}`}
+              type="button"
+              role="gridcell"
+              aria-pressed={date === selectedDate}
+              aria-label={`${formatAppointmentDate(date)}${count ? `, ${count} confirmed ${count === 1 ? 'booking' : 'bookings'}` : ''}`}
+              key={date}
+              onClick={() => setSelectedDate(date)}
+            >
+              <span>{day}</span>
+              {count > 0 && <sup>{count}</sup>}
+            </button>;
+          })}
+        </div></>}
+        {viewMode === 'month' && !searchTerm && !loading && !error && !filteredBookings.length && <p className="owner-calendar-no-results">No confirmed bookings in {monthLabel}. Future bookings will appear on their dates here.</p>}
+        {viewMode === 'agenda' && <section className="owner-calendar-agenda owner-calendar-month-agenda" aria-live="polite">
+          <div className="owner-calendar-agenda-heading"><div><span className="eyebrow">Month agenda</span><h3>{monthLabel}</h3></div><span className="owner-calendar-count">{filteredBookings.length} confirmed</span></div>
+          {loading && <p className="muted" role="status">Loading bookings…</p>}
+          {error && <p className="form-error" role="alert">{error}</p>}
+          {!loading && !error && !filteredBookings.length && <p className="muted">{searchTerm ? 'No bookings match your search.' : 'No confirmed bookings this month. They will appear here when available.'}</p>}
+          {agendaDates.map((date) => <div className="owner-calendar-agenda-day" key={date}>
+            <h4>{formatAppointmentDate(date)} <span>{(bookingsByDate.get(date) || []).length} booked</span></h4>
+            {(bookingsByDate.get(date) || []).map((booking) => renderBooking(booking, true))}
+          </div>)}
+          {!!filteredBookings.length && <p className="owner-calendar-time-note">Entries are ordered by queue number. This booking system stores appointment dates, not reserved start times.</p>}
+        </section>}
+        {viewMode === 'month' && searchTerm && !loading && !error && !filteredBookings.length && <p className="owner-calendar-no-results">No bookings match “{searchTerm}” in {monthLabel}.</p>}
+        {viewMode === 'month' && <section className="owner-calendar-agenda" aria-live="polite">
+          <div className="owner-calendar-agenda-heading"><div><span className="eyebrow">Day schedule</span><h3>{formatAppointmentDate(selectedDate)}</h3></div><span className="owner-calendar-count">{selectedBookings.length} confirmed</span></div>
+          {loading && <p className="muted" role="status">Loading bookings…</p>}
+          {error && <p className="form-error" role="alert">{error}</p>}
+          {!loading && !error && !selectedBookings.length && <p className="muted">{searchTerm ? 'No bookings match your search on this date.' : 'No confirmed bookings for this date.'}</p>}
+          {!!selectedBookings.length && <p className="owner-calendar-time-note">Bookings are ordered by queue number. The booking system currently stores a date, not a reserved appointment start time.</p>}
+          <div className="owner-calendar-bookings">{selectedBookings.map((booking) => renderBooking(booking))}</div>
+        </section>}
+      </section>
+    </div>
+  );
+}
+
 function InstallAppButton() {
   const [installPrompt, setInstallPrompt] = useState(null);
   const [installed, setInstalled] = useState(() => (
@@ -4453,6 +4790,59 @@ function InstallAppButton() {
         <span>Install app</span>
       </button>
       {message && <small className="footer-install-message" role="status">{message}</small>}
+    </div>
+  );
+}
+
+function ShareAppButton() {
+  const [message, setMessage] = useState('');
+
+  const shareApp = async () => {
+    const url = new URL('/', window.location.origin).href;
+    const shareData = {
+      title: 'SalonFlow',
+      text: 'Discover salons and book your next appointment with SalonFlow.',
+      url,
+    };
+
+    try {
+      if (navigator.share) {
+        await navigator.share(shareData);
+        setMessage('Thanks for sharing SalonFlow.');
+        return;
+      }
+
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        setMessage('Website link copied.');
+        return;
+      }
+
+      const temporaryInput = document.createElement('textarea');
+      temporaryInput.value = url;
+      temporaryInput.setAttribute('readonly', '');
+      temporaryInput.style.position = 'fixed';
+      temporaryInput.style.opacity = '0';
+      document.body.appendChild(temporaryInput);
+      temporaryInput.select();
+      document.execCommand('copy');
+      temporaryInput.remove();
+      setMessage('Website link copied.');
+    } catch (error) {
+      if (error?.name !== 'AbortError') {
+        console.error('Could not share SalonFlow.', error);
+        setMessage('Sharing is unavailable. Copy the address bar link.');
+      }
+    }
+  };
+
+  return (
+    <div className="footer-share-control">
+      <button className="footer-share-button" type="button" onClick={shareApp} aria-label="Share SalonFlow website">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="5" r="2.5" /><circle cx="6" cy="12" r="2.5" /><circle cx="18" cy="19" r="2.5" /><path d="m8.2 10.8 7.6-4.5M8.2 13.2l7.6 4.5" /></svg>
+        <span>Share app</span>
+      </button>
+      {message && <small className="footer-share-message" role="status">{message}</small>}
     </div>
   );
 }
@@ -4525,6 +4915,8 @@ function App() {
   const [salonOpenUpdates, setSalonOpenUpdates] = useState({});
   const [ownerSalonsLoaded, setOwnerSalonsLoaded] = useState(false);
   const [ownerSalonId, setOwnerSalonId] = useState('');
+  const [ownerHasFutureBookings, setOwnerHasFutureBookings] = useState(false);
+  const [ownerCalendarOpen, setOwnerCalendarOpen] = useState(false);
   const [queue, setQueue] = useState([]);
   const [blockedCustomers, setBlockedCustomers] = useState([]);
   const [rejectingBookingId, setRejectingBookingId] = useState('');
@@ -4546,6 +4938,7 @@ function App() {
   const bookingCloseRef = useRef(null);
   const pendingAdminChatRef = useRef(false);
   const toastTimerRef = useRef(null);
+  const ownerQueueRequestRef = useRef(0);
   const requestedSalonIdRef = useRef(new URLSearchParams(window.location.search).get('salon') || '');
   const [salonQr, setSalonQr] = useState(null);
 
@@ -5058,15 +5451,18 @@ function App() {
 
   const loadQueue = useCallback(async () => {
     if (!ownerSalonId || user?.isActive === false || !isOnline || usingOfflineSession) return;
+    const requestId = ++ownerQueueRequestRef.current;
     try {
       const result = await api(`/api/bookings/owner/${ownerSalonId}/queue`);
+      if (requestId !== ownerQueueRequestRef.current) return;
       setQueue(result.queue);
+      setOwnerHasFutureBookings(Boolean(result.hasFutureBookings));
       if (Number.isFinite(result.serverClockOffsetMs)) setServerClockOffsetMs(result.serverClockOffsetMs);
       setBlockedCustomers(Array.isArray(result.blockedCustomers) ? result.blockedCustomers : []);
       setOwnerBookingHistory(Array.isArray(result.bookings) ? result.bookings : []);
       setError((current) => current.includes('/api/bookings/owner/') && current.endsWith('/history') ? '' : current);
     } catch (requestError) {
-      setError(requestError.message);
+      if (requestId === ownerQueueRequestRef.current) setError(requestError.message);
     }
   }, [ownerSalonId, user?.isActive, isOnline, usingOfflineSession]);
 
@@ -5360,7 +5756,10 @@ function App() {
     if (user?.role !== 'owner' || user.isActive === false || !ownerSalonId) return undefined;
     loadQueue();
     const timer = window.setInterval(loadQueue, 20_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      ownerQueueRequestRef.current += 1;
+      window.clearInterval(timer);
+    };
   }, [user, ownerSalonId, loadQueue]);
 
   const fastest = useMemo(() => salons.filter((salon) => salon.isOpen).sort((a, b) => a.waitMinutes - b.waitMinutes)[0], [salons]);
@@ -6146,6 +6545,21 @@ function App() {
                   </svg>
                   <span className="salon-qr-top-copy"><strong>Show QR</strong></span>
                 </button>
+                {ownerSalonId && <button
+                  className={`salon-qr-top-button owner-calendar-top-button ${ownerHasFutureBookings ? 'has-upcoming-bookings' : ''}`}
+                  type="button"
+                  disabled={!isOnline}
+                  onClick={() => setOwnerCalendarOpen(true)}
+                  aria-label={`Open booking calendar for ${ownerSalons.find((salon) => salon.id === ownerSalonId)?.name || 'selected salon'}`}
+                  title={!isOnline ? 'Connect to the internet to open the salon calendar' : ownerHasFutureBookings ? 'View calendar and confirmed future bookings' : 'Open this salon’s calendar'}
+                >
+                  <svg className="salon-qr-top-icon owner-calendar-top-icon" viewBox="0 0 32 32" aria-hidden="true">
+                    <rect x="4" y="7" width="24" height="21" rx="3" />
+                    <path d="M10 4v6M22 4v6M4 13h24M9 18h4M17 18h5M9 23h4" />
+                  </svg>
+                  <span className="salon-qr-top-copy"><strong>Calendar</strong></span>
+                  {ownerHasFutureBookings && <span className="owner-calendar-upcoming-dot" aria-label="Has future bookings" />}
+                </button>}
                 <button className="button button-soft" onClick={() => setShowSalonForm((visible) => !visible)}>{showSalonForm ? 'Close form' : '+ Add a salon'}</button>
               </div>
             </div>
@@ -6178,7 +6592,7 @@ function App() {
                 <LoadMoreButton shown={ownerSalonList.visibleItems.length} total={ownerSalons.length} onClick={ownerSalonList.loadMore} label="salons" />
               </div>
               <div className="panel-box queue-panel">
-                <div className="panel-title-row"><h3>Live queue</h3><select value={ownerSalonId} onChange={(event) => setOwnerSalonId(event.target.value)} aria-label="Choose salon"><option value="">Choose salon</option>{ownerSalons.map((salon) => <option key={salon.id} value={salon.id}>{salon.name}</option>)}</select></div>
+                <div className="panel-title-row"><h3>Live queue</h3><select value={ownerSalonId} onChange={(event) => { setOwnerHasFutureBookings(false); setOwnerSalonId(event.target.value); }} aria-label="Choose salon"><option value="">Choose salon</option>{ownerSalons.map((salon) => <option key={salon.id} value={salon.id}>{salon.name}</option>)}</select></div>
                 {!queue.length && <p className="muted">No customers are waiting right now.</p>}
                 {blockedCustomers.length > 0 && <section className="blocked-customers">
                   <h4>Blocked customers ({blockedCustomers.length})</h4>
@@ -6282,6 +6696,7 @@ function App() {
         </div>
         <InstallAppButton />
         <div className="footer-actions">
+          <ShareAppButton />
           <button className="footer-contact" type="button" onClick={openAdminContact}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5" /><path d="m5 7 7 5.5L19 7" /></svg>
             <span>Contact admin</span>
@@ -6336,6 +6751,11 @@ function App() {
       />}
       <ConfirmationDialog confirmation={confirmation} onResolve={resolveConfirmation} />
       {salonQr && <SalonQrDialog salon={salonQr} onClose={() => setSalonQr(null)} />}
+      {ownerCalendarOpen && ownerSalonId && <OwnerCalendarDialog
+        salonId={ownerSalonId}
+        salonName={ownerSalons.find((salon) => salon.id === ownerSalonId)?.name || 'Salon'}
+        onClose={() => setOwnerCalendarOpen(false)}
+      />}
       {busy && !upiPayment && <div className="payment-preparing-backdrop" role="status" aria-live="polite">
         <div className="payment-preparing-card">
           <span className="payment-loader-spinner" aria-hidden="true" />
