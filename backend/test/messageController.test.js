@@ -638,7 +638,7 @@ test('sending a chat message keeps only the latest ten messages', async () => {
   }
 });
 
-test('starting a chat sends a privacy-safe device push to the recipient', async () => {
+test('starting a chat includes a bounded message preview in the recipient device push', async () => {
   const originals = {
     findOneAndUpdate: Conversation.findOneAndUpdate,
     userFindOne: User.findOne,
@@ -676,8 +676,20 @@ test('starting a chat sends a privacy-safe device push to the recipient', async 
     assert.equal(pushes[0][0].userId, recipientId);
     assert.equal(pushes[0][0].conversationId, conversationId.toString());
     assert.equal(pushes[0][0].title, 'New message from Customer One');
-    assert.equal(pushes[0][0].message, 'Open SalonFlow to read this message.');
-    assert.equal(pushes[0][0].message.includes('private message body'), false);
+    assert.equal(pushes[0][0].message, 'A private message body.');
+
+    const longMessage = 'A private message 🌟 '.repeat(20);
+    await startConversation({
+      body: { recipientId: recipientId.toString(), message: longMessage },
+      user: { _id: senderId, name: 'Customer One', role: 'user', isActive: true },
+    }, createResponse(), (error) => { throw error; });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const longPreview = pushes[1][0].message;
+    assert.ok(longPreview.length <= 140);
+    assert.ok(longPreview.endsWith('...'));
+    assert.ok(longPreview.includes('🌟'));
+    assert.doesNotMatch(longPreview, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
   } finally {
     Conversation.findOneAndUpdate = originals.findOneAndUpdate;
     User.findOne = originals.userFindOne;

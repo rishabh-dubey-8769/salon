@@ -14,6 +14,7 @@ const {
 } = require('../utils/bookingNotifications');
 const { pruneNotificationHistoryForRole } = require('../utils/notificationRetention');
 const Notification = require('../models/notification');
+const { notifyOwnerOfSalonApproval } = require('../utils/salonNotifications');
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const isNumericInput = (value) =>
@@ -92,12 +93,31 @@ const setSalonApproval = async (req, res, next) => {
     if (!mongoose.isValidObjectId(req.params.id) || typeof req.body.isApproved !== 'boolean') {
       return res.status(400).json({ success: false, message: 'Provide a valid salon id and approval status.' });
     }
-    const salon = await Salon.findByIdAndUpdate(
-      req.params.id,
-      { isApproved: req.body.isApproved },
-      { new: true, runValidators: true }
-    );
+    let salon;
+    let newlyApproved = false;
+    if (req.body.isApproved) {
+      salon = await Salon.findOneAndUpdate(
+        { _id: req.params.id, isApproved: { $ne: true } },
+        { $set: { isApproved: true } },
+        { new: true, runValidators: true }
+      );
+      newlyApproved = Boolean(salon);
+      if (!salon) salon = await Salon.findById(req.params.id);
+    } else {
+      salon = await Salon.findByIdAndUpdate(
+        req.params.id,
+        { isApproved: false },
+        { new: true, runValidators: true }
+      );
+    }
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
+    if (newlyApproved) {
+      try {
+        await notifyOwnerOfSalonApproval(salon);
+      } catch (error) {
+        console.error('Could not create salon owner approval notification:', error.message);
+      }
+    }
     return res.json({ success: true, salon });
   } catch (error) {
     return next(error);
@@ -455,9 +475,17 @@ const updateManagedSalon = async (req, res, next) => {
       salon.image = image;
     }
     if (isActive !== undefined) salon.isActive = isActive;
+    const wasApproved = salon.isApproved;
     if (isApproved !== undefined) salon.isApproved = isApproved;
     if (isOpen !== undefined) salon.isOpen = isOpen;
     await salon.save();
+    if (isApproved === true && !wasApproved) {
+      try {
+        await notifyOwnerOfSalonApproval(salon);
+      } catch (error) {
+        console.error('Could not create salon owner approval notification:', error.message);
+      }
+    }
     return res.json({ success: true, message: 'Salon details updated.', salon });
   } catch (error) {
     return next(error);

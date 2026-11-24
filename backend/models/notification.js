@@ -55,6 +55,8 @@ const notificationSchema = new mongoose.Schema(
         'booking_rejected',
         'booking_completed',
         'salon_customer_blocked',
+        'salon_pending_approval',
+        'salon_approved',
         'account_blocked',
         'admin_broadcast',
       ],

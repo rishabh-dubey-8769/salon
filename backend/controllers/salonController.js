@@ -7,11 +7,17 @@ const Notification = require('../models/notification');
 const distanceKm = require('../utils/distance');
 const { isAppointmentDateDue } = require('../utils/appointmentDate');
 const { pruneNotificationHistoryForRole } = require('../utils/notificationRetention');
+const normalizeContactPhone = require('../utils/contactPhone');
+const { notifyAdminsOfPendingSalon } = require('../utils/salonNotifications');
 const isNumericInput = (value) =>
   (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) &&
   Number.isFinite(Number(value));
 const isCoordinate = (value, minimum, maximum) =>
   isNumericInput(value) && Number(value) >= minimum && Number(value) <= maximum;
+const normalizeSalonPhone = (value) => {
+  if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) return '';
+  return normalizeContactPhone(value);
+};
 const isValidImageDataUrl = (value) =>
   typeof value === 'string' &&
   value.length <= 400_000 &&
@@ -268,8 +274,10 @@ const getSalonById = async (req, res, next) => {
 const createSalon = async (req, res, next) => {
   try {
     const { name, city, address, phone, lat, lng, pinCode = '', services, image, images } = req.body;
+    const normalizedPhone = normalizeSalonPhone(phone);
     if (
       !name || !city || !address || !Array.isArray(services) || services.length === 0 ||
+      normalizedPhone === null ||
       !isCoordinate(lat, -90, 90) || !isCoordinate(lng, -180, 180) ||
       typeof pinCode !== 'string' || pinCode.trim().length > 20 ||
       !isValidSalonLogo(image) || !areValidSalonPhotos(images, image)
@@ -281,7 +289,7 @@ const createSalon = async (req, res, next) => {
       name,
       city,
       address,
-      phone,
+      phone: normalizedPhone,
       lat: Number(lat),
       lng: Number(lng),
       pinCode: pinCode.trim(),
@@ -290,10 +298,23 @@ const createSalon = async (req, res, next) => {
       images: images || [],
       isApproved: false,
     });
+    const owner = await User.findByIdAndUpdate(
+      req.user.id,
+      { $set: { contactPhone: normalizedPhone } },
+      { new: true, runValidators: true }
+    );
+    if (!owner) return res.status(404).json({ success: false, message: 'Salon owner account not found.' });
+    await Salon.updateMany({ ownerId: req.user.id }, { $set: { phone: normalizedPhone } });
+    try {
+      await notifyAdminsOfPendingSalon(salon);
+    } catch (error) {
+      console.error('Could not create admin notification for pending salon approval:', error.message);
+    }
     return res.status(201).json({
       success: true,
       message: 'Salon submitted for admin approval.',
       salon,
+      owner: { name: owner.name, contactPhone: owner.contactPhone },
     });
   } catch (error) {
     return next(error);
@@ -306,12 +327,14 @@ const updateMySalon = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Invalid salon id.' });
     }
 
-    const { name, city, address, phone, lat, lng, pinCode, services, image, images } = req.body;
+    const { name, ownerName, city, address, phone, lat, lng, pinCode, services, image, images } = req.body;
+    const normalizedPhone = normalizeSalonPhone(phone);
     if (
       typeof name !== 'string' || !name.trim() || name.trim().length > 100 ||
+      (Object.hasOwn(req.body, 'ownerName') && (typeof ownerName !== 'string' || !ownerName.trim() || ownerName.trim().length > 80)) ||
       typeof city !== 'string' || !city.trim() || city.trim().length > 80 ||
       typeof address !== 'string' || !address.trim() || address.trim().length > 200 ||
-      typeof phone !== 'string' || phone.length > 20 ||
+      normalizedPhone === null ||
       !isCoordinate(lat, -90, 90) ||
       !isCoordinate(lng, -180, 180) ||
       (pinCode !== undefined && (typeof pinCode !== 'string' || pinCode.trim().length > 20)) ||
@@ -353,7 +376,7 @@ const updateMySalon = async (req, res, next) => {
     salon.name = name.trim();
     salon.city = city.trim();
     salon.address = address.trim();
-    salon.phone = phone.trim();
+    salon.phone = normalizedPhone;
     salon.lat = Number(lat);
     salon.lng = Number(lng);
     if (pinCode !== undefined) salon.pinCode = pinCode.trim();
@@ -361,7 +384,21 @@ const updateMySalon = async (req, res, next) => {
     if (Object.hasOwn(req.body, 'image')) salon.image = image || undefined;
     if (Object.hasOwn(req.body, 'images')) salon.images = images;
     await salon.save();
-    return res.json({ success: true, message: 'Salon details saved.', salon });
+    await Salon.updateMany({ ownerId: req.user.id }, { $set: { phone: normalizedPhone } });
+    const ownerUpdates = { contactPhone: normalizedPhone };
+    if (Object.hasOwn(req.body, 'ownerName')) ownerUpdates.name = ownerName.trim();
+    const owner = await User.findByIdAndUpdate(
+      req.user.id,
+      { $set: ownerUpdates },
+      { new: true, runValidators: true }
+    );
+    if (!owner) return res.status(404).json({ success: false, message: 'Salon owner account not found.' });
+    return res.json({
+      success: true,
+      message: 'Salon details and owner contact details saved.',
+      salon,
+      owner: { name: owner.name, contactPhone: owner.contactPhone },
+    });
   } catch (error) {
     return next(error);
   }

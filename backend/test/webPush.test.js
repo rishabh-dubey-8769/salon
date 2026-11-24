@@ -139,10 +139,10 @@ test('push deliveries target subscribed accounts and avoid embedding booking det
       id: 'message-1',
       conversationId: '507f1f77bcf86cd799439011',
       title: 'New message from Salon Owner',
-      message: 'Open SalonFlow to read this message.',
+      message: 'Your message is ready.',
     }], pushClient);
     assert.equal(deliveries[1].payload.url, '/?conversationId=507f1f77bcf86cd799439011#messages');
-    assert.equal(deliveries[1].payload.body, 'Open SalonFlow to read this message.');
+    assert.equal(deliveries[1].payload.body, 'Your message is ready.');
   } finally {
     process.env.PUSH_VAPID_PUBLIC_KEY = originals.publicKey;
     process.env.PUSH_VAPID_PRIVATE_KEY = originals.privateKey;
@@ -188,6 +188,46 @@ test('notification upserts trigger device delivery but read-state updates do not
     postHook.fn.call(readUpdateContext, { matchedCount: 1, upsertedCount: 0 });
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(subscriptionQueries, 1);
+  } finally {
+    process.env.PUSH_VAPID_PUBLIC_KEY = originals.publicKey;
+    process.env.PUSH_VAPID_PRIVATE_KEY = originals.privateKey;
+    process.env.PUSH_VAPID_SUBJECT = originals.subject;
+    PushSubscription.find = originals.find;
+  }
+});
+
+test('new in-app notifications trigger device pushes for their recipients', async () => {
+  const originals = {
+    publicKey: process.env.PUSH_VAPID_PUBLIC_KEY,
+    privateKey: process.env.PUSH_VAPID_PRIVATE_KEY,
+    subject: process.env.PUSH_VAPID_SUBJECT,
+    find: PushSubscription.find,
+  };
+  const keys = webpush.generateVAPIDKeys();
+  process.env.PUSH_VAPID_PUBLIC_KEY = keys.publicKey;
+  process.env.PUSH_VAPID_PRIVATE_KEY = keys.privateKey;
+  process.env.PUSH_VAPID_SUBJECT = 'mailto:push@example.com';
+  let subscriptionQueries = 0;
+  PushSubscription.find = () => {
+    subscriptionQueries += 1;
+    return { lean: async () => [] };
+  };
+  const savedHook = Notification.schema.s.hooks._posts.get('save')
+    .find(({ fn }) => fn.name === 'sendDeviceNotification');
+  const insertedHook = Notification.schema.s.hooks._posts.get('insertMany')
+    .find(({ fn }) => fn.name === 'sendDeviceNotifications');
+  const notification = {
+    userId: 'admin-1',
+    title: 'Salon approval requested',
+    message: 'A salon is awaiting review.',
+  };
+
+  try {
+    savedHook.fn.call(notification, notification);
+    await new Promise((resolve) => setImmediate(resolve));
+    insertedHook.fn([notification]);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(subscriptionQueries, 2);
   } finally {
     process.env.PUSH_VAPID_PUBLIC_KEY = originals.publicKey;
     process.env.PUSH_VAPID_PRIVATE_KEY = originals.privateKey;

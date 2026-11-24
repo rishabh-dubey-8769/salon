@@ -10,6 +10,19 @@ const validMessage = (value) => typeof value === 'string' && value.trim().length
 const validClientMessageId = (value) => value === undefined || value === null || value === '' ||
   (typeof value === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value));
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const MESSAGE_PUSH_PREVIEW_LENGTH = 140;
+
+const messagePushPreview = (message) => {
+  const normalizedMessage = message.replace(/\s+/g, ' ').trim();
+  if (normalizedMessage.length <= MESSAGE_PUSH_PREVIEW_LENGTH) return normalizedMessage;
+
+  let preview = '';
+  for (const character of normalizedMessage) {
+    if (preview.length + character.length > MESSAGE_PUSH_PREVIEW_LENGTH - 3) break;
+    preview += character;
+  }
+  return `${preview.trimEnd()}...`;
+};
 
 const getParticipantKey = (firstId, secondId) => [firstId.toString(), secondId.toString()].sort().join(':');
 const getObjectIdString = (value) => {
@@ -104,14 +117,14 @@ const appendMessage = async (conversation, senderId, recipientId, text, replyToM
   return { message: updated.messages[updated.messages.length - 1], created: true };
 };
 
-const notifyMessageRecipient = (recipientId, senderName, conversationId, messageId) => {
+const notifyMessageRecipient = (recipientId, senderName, conversationId, messageId, messageText) => {
   setImmediate(() => {
     webPush.sendPushToUsers([{
       userId: recipientId,
       id: String(messageId),
       conversationId: String(conversationId),
       title: `New message from ${senderName || 'Someone'}`,
-      message: 'Open SalonFlow to read this message.',
+      message: messagePushPreview(messageText),
     }]).catch((error) => {
       console.error('Could not send device notification for message:', error.message);
     });
@@ -291,7 +304,8 @@ const sendTo = async (req, res, next, recipient) => {
         recipient._id,
         req.user.name,
         conversation._id,
-        message._id
+        message._id,
+        message.text
       );
     }
     return res.status(201).json({
@@ -675,7 +689,8 @@ const sendConversationMessage = async (req, res, next) => {
         recipient._id,
         req.user.name,
         conversation._id,
-        message._id
+        message._id,
+        message.text
       );
     }
     return res.status(201).json({
