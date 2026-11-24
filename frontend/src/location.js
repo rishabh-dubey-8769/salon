@@ -52,5 +52,5 @@ export function storeLocationFix(fix, storage = globalThis.sessionStorage) {
 export function formatSalonDistance(distanceKm, accuracyMeters = 0) {
   if (!Number.isFinite(distanceKm) || distanceKm < 0) return 'Distance unknown';
   const meters = Math.round(distanceKm * 1000);
-  return meters < 1000 ? `${meters} metres away` : `${distanceKm.toFixed(1)} kilometres away`;
+  return meters < 1000 ? `${meters} m` : `${distanceKm.toFixed(1)} km`;
 }

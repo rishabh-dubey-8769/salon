@@ -1482,7 +1482,7 @@ function ProfilePage({ user, onUserUpdated, onBack, onSignOut, onAnnouncementCha
           <div><h1>Your profile</h1></div>
         </div>
         <AccountSettingsButton onClick={onOpenSettings} />
-        <button className="button button-soft profile-signout" onClick={onSignOut}>Sign out</button>
+        <button className="button signout-button profile-signout" type="button" onClick={onSignOut}>Sign out</button>
       </div>
 
       {user.role === 'admin' && <AnnouncementManager userId={user.id} onChanged={onAnnouncementChanged} />}
@@ -1951,6 +1951,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
 
 const emptyService = () => ({ name: '', category: '', price: '', durationMinutes: '30' });
 const emptySalonDraft = () => ({
+  ownerName: '',
   name: '',
   city: '',
   address: '',
@@ -1962,7 +1963,8 @@ const emptySalonDraft = () => ({
   images: [],
   services: [emptyService()],
 });
-const salonToDraft = (salon) => ({
+const salonToDraft = (salon, ownerName) => ({
+  ownerName: ownerName || '',
   name: salon.name || '',
   city: salon.city || '',
   address: salon.address || '',
@@ -1981,7 +1983,7 @@ const salonToDraft = (salon) => ({
   })),
 });
 
-function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onBack, onSignOut, onOpenSettings }) {
+function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onUserUpdated, onBack, onSignOut, onOpenSettings }) {
   const [selectedId, setSelectedId] = useState(salons[0]?.id || '');
   const [creating, setCreating] = useState(false);
   const [editingSalon, setEditingSalon] = useState(false);
@@ -2002,10 +2004,10 @@ function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onB
   }, [salons, selectedId]);
 
   useEffect(() => {
-    setDraft(creating ? emptySalonDraft() : selectedSalon ? salonToDraft(selectedSalon) : emptySalonDraft());
+    setDraft(creating ? emptySalonDraft() : selectedSalon ? salonToDraft(selectedSalon, user.name) : emptySalonDraft());
     setError('');
     setMessage('');
-  }, [creating, selectedId, selectedSalon]);
+  }, [creating, selectedId, selectedSalon, user.name]);
 
   useEffect(() => {
     setEditingSalon(false);
@@ -2062,6 +2064,7 @@ function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onB
     setMessage('');
     const body = {
       ...draft,
+      ownerName: creating ? undefined : draft.ownerName.trim(),
       lat: Number(draft.lat),
       lng: Number(draft.lng),
       services: draft.services.map((service) => ({
@@ -2078,6 +2081,7 @@ function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onB
       const result = creating
         ? await api('/api/salons', { method: 'POST', body: JSON.stringify(body) })
         : await api(`/api/salons/mine/${selectedId}`, { method: 'PATCH', body: JSON.stringify(body) });
+      if (result.owner) onUserUpdated({ ...user, ...result.owner });
       await onRefresh();
       await onSalonChanged();
       setCreating(false);
@@ -2119,7 +2123,7 @@ function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onB
   };
 
   const cancelSalonEdit = () => {
-    if (selectedSalon) setDraft(salonToDraft(selectedSalon));
+    if (selectedSalon) setDraft(salonToDraft(selectedSalon, user.name));
     setError('');
     setMessage('');
     setEditingSalon(false);
@@ -2133,13 +2137,13 @@ function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onB
           <div><h1>{creating || !selectedSalon ? 'Create your salon profile' : selectedSalon.name}</h1></div>
         </div>
         <AccountSettingsButton onClick={onOpenSettings} />
-        <button className="button button-soft profile-signout" onClick={onSignOut}>Sign out</button>
+        <button className="button signout-button profile-signout" type="button" onClick={onSignOut}>Sign out</button>
       </div>
 
       <div className="salon-owner-account-details panel-box" aria-label="Owner account details">
         <div><span>Account name</span><strong>{user.name || 'Not added'}</strong></div>
         <div><span>Email</span><strong>{user.email || 'Not added'}</strong></div>
-        <div><span>Phone</span><strong>{user.contactPhone || user.phone || 'Not added'}</strong></div>
+        <div><span>Phone</span><strong>{selectedSalon?.phone || user.contactPhone || 'Not added'}</strong></div>
         <div><span>UID</span><strong>{user.uid || 'Not assigned'}</strong></div>
       </div>
 
@@ -2219,6 +2223,7 @@ function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onB
             <form className="salon-profile-form panel-box" onSubmit={submit}>
               <h2>{creating ? 'Salon details' : 'Edit details'}</h2>
               <div className="salon-profile-fields">
+                {!creating && <label>Account owner name<input value={draft.ownerName} onChange={(event) => updateField('ownerName', event.target.value)} maxLength={80} required /></label>}
                 <label>Salon name<input value={draft.name} onChange={(event) => updateField('name', event.target.value)} maxLength={100} required /></label>
                 <label>City<input value={draft.city} onChange={(event) => updateField('city', event.target.value)} maxLength={80} required /></label>
                 <label className="salon-profile-wide">Address<input value={draft.address} onChange={(event) => updateField('address', event.target.value)} maxLength={200} required /></label>
@@ -5051,7 +5056,7 @@ function RestrictedAccountPage({ onOpenAdminChat, onOpenNotifications, onSignOut
       <div className="restricted-account-actions">
         <button className="button button-soft" type="button" onClick={onOpenNotifications}>View notifications</button>
         <button className="button button-primary" type="button" onClick={onOpenAdminChat} disabled={openingAdminChat} aria-busy={openingAdminChat}>{openingAdminChat && openingAdminChatLoader && <span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />}{openingAdminChat ? 'Opening chat…' : 'Message admin'}</button>
-        <button className="button button-soft" type="button" onClick={onSignOut}>Sign out</button>
+        <button className="button signout-button restricted-signout" type="button" onClick={onSignOut}>Sign out</button>
       </div>
     </section>
   );
@@ -5315,10 +5320,12 @@ function OwnerCalendarDialog({ salonId, salonName, onClose }) {
         </header>
         <div className="owner-calendar-controls">
           <button className="owner-calendar-today" type="button" onClick={showToday}>Today</button>
-          <button className="owner-calendar-arrow" type="button" onClick={() => changeMonth(-1)} aria-label="Previous month">‹</button>
-          <label className="owner-calendar-month-select"><span className="sr-only">Month</span><select value={month} onChange={(event) => changeMonthPart('month', event.target.value)}>{Array.from({ length: 12 }, (_, index) => <option value={index} key={index}>{new Date(2000, index, 1).toLocaleDateString(undefined, { month: 'long' })}</option>)}</select></label>
-          <label className="owner-calendar-year-select"><span className="sr-only">Year</span><select value={year} onChange={(event) => changeMonthPart('year', event.target.value)}>{years.map((optionYear) => <option value={optionYear} key={optionYear}>{optionYear}</option>)}</select></label>
-          <button className="owner-calendar-arrow" type="button" onClick={() => changeMonth(1)} aria-label="Next month">›</button>
+          <div className="owner-calendar-navigation">
+            <button className="owner-calendar-arrow" type="button" onClick={() => changeMonth(-1)} aria-label="Previous month">‹</button>
+            <label className="owner-calendar-month-select"><span className="sr-only">Month</span><select value={month} onChange={(event) => changeMonthPart('month', event.target.value)}>{Array.from({ length: 12 }, (_, index) => <option value={index} key={index}>{new Date(2000, index, 1).toLocaleDateString(undefined, { month: 'long' })}</option>)}</select></label>
+            <label className="owner-calendar-year-select"><span className="sr-only">Year</span><select value={year} onChange={(event) => changeMonthPart('year', event.target.value)}>{years.map((optionYear) => <option value={optionYear} key={optionYear}>{optionYear}</option>)}</select></label>
+            <button className="owner-calendar-arrow" type="button" onClick={() => changeMonth(1)} aria-label="Next month">›</button>
+          </div>
         </div>
         <div className="owner-calendar-toolbar">
           <div className="owner-calendar-view-toggle" role="group" aria-label="Calendar view">
@@ -6908,6 +6915,8 @@ function App() {
   const bookingServiceList = useLoadMore(selectedSalon?.services || [], selectedSalon?.id || '');
   const reportSalons = user?.role === 'admin' ? adminSalons : ownerSalons;
   const qrSalon = ownerSalons.find((salon) => salon.id === ownerSalonId) || ownerSalons[0] || null;
+  const closeSalonQr = useCallback(() => setSalonQr(null), []);
+  const closeOwnerCalendar = useCallback(() => setOwnerCalendarOpen(false), []);
   const reportCategories = [...new Set([
     'Haircut',
     'Beard',
@@ -6939,7 +6948,7 @@ function App() {
               <span className="nav-bell-emoji" aria-hidden="true"><span className="nav-bell-glyph">🔔</span></span>
               {unreadNotifications > 0 && <span className="nav-unread-badge">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>}
             </button>
-            <button className="nav-signout-button" type="button" onClick={signOut}><svg className="nav-item-icon nav-icon-signout" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5v16h5M14 8l4 4-4 4M8 12h10" /></svg><span>Sign out</span></button>
+            <button className="nav-signout-button signout-button" type="button" onClick={signOut}><svg className="nav-item-icon nav-icon-signout" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5v16h5M14 8l4 4-4 4M8 12h10" /></svg><span>Sign out</span></button>
           </> : <>
           <a className={page === 'home' && !salonSearchOpen ? 'active' : ''} aria-current={page === 'home' && !salonSearchOpen ? 'page' : undefined} href="#home" onClick={openHome}><svg className="nav-item-icon nav-icon-home" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z" /></svg><span>Home</span></a>
           <button className={`nav-search-button ${salonSearchOpen ? 'active' : ''}`} type="button" onClick={focusSalonSearch} aria-label="Search salons"><svg className="nav-item-icon nav-icon-search" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.5 4.5" /></svg><span>Search</span></button>
@@ -7042,6 +7051,7 @@ function App() {
               loaded={ownerSalonsLoaded}
               onRefresh={loadOwnerSalons}
               onSalonChanged={loadSalons}
+              onUserUpdated={setUser}
               onBack={openHome}
               onSignOut={signOut}
               onOpenSettings={() => setPage('settings')}
@@ -7150,29 +7160,35 @@ function App() {
                     </>}
                   </div>
                   <div className="salon-card-body">
-                    <div className="title-row"><h3>{salon.name}</h3><span className="rating">{salon.ratingCount ? `★ ${salon.rating.toFixed(1)} (${salon.ratingCount})` : 'New'}</span></div>
-                    <div className="salon-rating-row">
-                      <span>{mySalonRatings[salon.id] ? `Your rating: ${mySalonRatings[salon.id]}/5` : 'Rate this salon'}</span>
-                      <div className="salon-rating-stars" role="group" aria-label={`Rate ${salon.name}`}>
-                        {[1, 2, 3, 4, 5].map((star) => (
-                          <button
-                            key={star}
-                            type="button"
-                            className={star <= (mySalonRatings[salon.id] || 0) ? 'is-selected' : ''}
-                            aria-label={`Rate ${salon.name} ${star} out of 5 stars`}
-                            aria-pressed={mySalonRatings[salon.id] === star}
-                            disabled={ratingSavingFor === salon.id}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              submitSalonRating(salon.id, star);
-                            }}
-                          >★</button>
-                        ))}
+                    <div className="salon-card-info">
+                      <div className="title-row"><h3>{salon.name}</h3><span className="rating">{salon.ratingCount ? `★ ${salon.rating.toFixed(1)} (${salon.ratingCount})` : 'New'}</span></div>
+                      <div className="salon-rating-row">
+                        <span>{mySalonRatings[salon.id] ? `Your rating: ${mySalonRatings[salon.id]}/5` : 'Rate this salon'}</span>
+                        <div className="salon-rating-stars" role="group" aria-label={`Rate ${salon.name}`}>
+                          {[1, 2, 3, 4, 5].map((star) => (
+                            <button
+                              key={star}
+                              type="button"
+                              className={star <= (mySalonRatings[salon.id] || 0) ? 'is-selected' : ''}
+                              aria-label={`Rate ${salon.name} ${star} out of 5 stars`}
+                              aria-pressed={mySalonRatings[salon.id] === star}
+                              disabled={ratingSavingFor === salon.id}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                submitSalonRating(salon.id, star);
+                              }}
+                            >★</button>
+                          ))}
+                        </div>
+                      </div>
+                      <p className="salon-address">{salon.address}, {salon.city}</p>
+                      <div className="salon-metrics">
+                        <span><span aria-hidden="true">⏰</span> {formatWaitDuration(salon.waitMinutes)} wait</span>
+                        <span title={locationFixRef.current ? `Straight-line distance; location accuracy is about ±${Math.round(locationFixRef.current.accuracy)} m. Google Maps provides the road route distance.` : 'Straight-line distance; Google Maps provides the road route distance'}><span aria-hidden="true">📍</span> {formatSalonDistance(salon.distanceKm, locationFixRef.current?.accuracy)}</span>
+                        <span><span aria-hidden="true">👤</span> {salon.queueCount} waiting</span>
                       </div>
                     </div>
-                    <p className="salon-address">{salon.address}, {salon.city}</p>
-                    <div className="salon-metrics"><span>◷ {formatWaitDuration(salon.waitMinutes)} wait</span><span title={locationFixRef.current ? `Straight-line distance; location accuracy is about ±${Math.round(locationFixRef.current.accuracy)} m. Google Maps provides the road route distance.` : 'Straight-line distance; Google Maps provides the road route distance'}>{formatSalonDistance(salon.distanceKm, locationFixRef.current?.accuracy)}</span><span>{salon.queueCount} waiting</span></div>
-                    <div className="service-tags">{salon.services.slice(0, 3).map((service) => <span key={service._id}>{service.name} · {money(service.price)}</span>)}</div>
+                    {!!salon.services.length && <div className="service-tags">{salon.services.map((service) => <span key={service._id}>{service.name} · {money(service.price)}</span>)}</div>}
                     <div className="salon-card-quick-actions">
                       <MapsLocateLink salon={salon} location={location} stopPropagation />
                       <SalonVisitingCardButton salon={salon} />
@@ -7429,7 +7445,7 @@ function App() {
           <button type="button" className={`${page === 'notifications' ? 'active' : ''} ${upiReturnAttention ? 'attention' : ''}`} onClick={() => openProtectedPage('notifications')}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" /><path d="M10 21h4" /></svg><span>Alerts</span>{unreadNotifications > 0 && <b>{unreadNotifications > 99 ? '99+' : unreadNotifications}</b>}
           </button>
-          <button type="button" onClick={signOut}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5v16h5M14 8l4 4-4 4M8 12h10" /></svg><span>Sign out</span></button>
+          <button type="button" className="signout-button" onClick={signOut}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5v16h5M14 8l4 4-4 4M8 12h10" /></svg><span>Sign out</span></button>
         </> : <>
         <button type="button" className={page === 'home' && !salonSearchOpen ? 'active' : ''} aria-current={page === 'home' && !salonSearchOpen ? 'page' : undefined} onClick={openHome}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z" /></svg><span>Home</span>
@@ -7464,11 +7480,11 @@ function App() {
         }}
       />}
       <ConfirmationDialog confirmation={confirmation} onResolve={resolveConfirmation} />
-      {salonQr && <SalonQrDialog salon={salonQr} onClose={() => setSalonQr(null)} />}
+      {salonQr && <SalonQrDialog salon={salonQr} onClose={closeSalonQr} />}
       {ownerCalendarOpen && ownerSalonId && <OwnerCalendarDialog
         salonId={ownerSalonId}
         salonName={ownerSalons.find((salon) => salon.id === ownerSalonId)?.name || 'Salon'}
-        onClose={() => setOwnerCalendarOpen(false)}
+        onClose={closeOwnerCalendar}
       />}
       {busy && !upiPayment && <div className="payment-preparing-backdrop" role="status" aria-live="polite">
         <div className="payment-preparing-card">

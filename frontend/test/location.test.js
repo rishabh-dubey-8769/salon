@@ -73,11 +73,11 @@ test('a valid recent location fix is reused across a page refresh', () => {
   assert.equal(readStoredLocationFix(storage, 1_000_000 + 31 * 60 * 1000), null);
 });
 
-test('distances use metres below one kilometre and kilometres at or above it', () => {
-  assert.equal(formatSalonDistance(0.0044, 500), '4 metres away');
-  assert.equal(formatSalonDistance(0.2, 100), '200 metres away');
-  assert.equal(formatSalonDistance(0.9996), '1.0 kilometres away');
-  assert.equal(formatSalonDistance(6.8, 200), '6.8 kilometres away');
-  assert.equal(formatSalonDistance(1), '1.0 kilometres away');
+test('distances use compact units below and above one kilometre', () => {
+  assert.equal(formatSalonDistance(0.0044, 500), '4 m');
+  assert.equal(formatSalonDistance(0.2, 100), '200 m');
+  assert.equal(formatSalonDistance(0.9996), '1.0 km');
+  assert.equal(formatSalonDistance(6.8, 200), '6.8 km');
+  assert.equal(formatSalonDistance(1), '1.0 km');
   assert.equal(formatSalonDistance(null), 'Distance unknown');
 });
