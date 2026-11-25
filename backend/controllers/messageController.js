@@ -5,7 +5,8 @@ const Salon = require('../models/salon');
 const User = require('../models/user');
 const webPush = require('../utils/webPush');
 
-const participantFields = 'name email role uid contactPhone phone profileImage isActive';
+const participantFields = 'name email role uid contactPhone phone profileImage isActive isDeleted';
+const getParticipantFields = (role) => `${participantFields}${role === 'admin' ? ' +deletedAccountSnapshot' : ''}`;
 const validMessage = (value) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 2000;
 const validClientMessageId = (value) => value === undefined || value === null || value === '' ||
   (typeof value === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value));
@@ -222,15 +223,28 @@ const presentConversation = (conversation, userId, viewerRole) => {
       contactPhone,
       phone,
       isActive,
+      isDeleted,
+      deletedAccountSnapshot,
       ownerBlockedSalonIds,
       salonNames,
       salonContacts,
       salonProfiles,
     } = counterpart;
-    visibleParticipant = { _id, name, role, profileImage };
+    visibleParticipant = {
+      _id,
+      name: isDeleted ? 'Deleted account' : name,
+      role,
+      profileImage: isDeleted ? undefined : profileImage,
+      isDeleted: Boolean(isDeleted),
+    };
     if (email) visibleParticipant.email = email;
     if (viewerRole === 'admin') {
-      if (uid) visibleParticipant.uid = uid;
+      if (isDeleted && deletedAccountSnapshot) {
+        visibleParticipant.deletedAccountSnapshot = deletedAccountSnapshot;
+        visibleParticipant.name = deletedAccountSnapshot.name;
+        visibleParticipant.email = deletedAccountSnapshot.email || '';
+        visibleParticipant.uid = deletedAccountSnapshot.uid || '';
+      } else if (uid) visibleParticipant.uid = uid;
       if (contactPhone || phone) visibleParticipant.contactPhone = contactPhone || phone;
       visibleParticipant.isActive = isActive;
     }
@@ -331,6 +345,7 @@ const messageSalonOwner = async (req, res, next) => {
       _id: req.params.id,
       isApproved: true,
       isActive: true,
+      isDeleted: { $ne: true },
     }).select('+blockedCustomerIds').populate('ownerId', '_id isActive');
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
     if (salon.blockedCustomerIds.some((customerId) => customerId.equals(req.user._id))) {
@@ -506,7 +521,7 @@ const getInbox = async (req, res, next) => {
     let conversations = page > pages
       ? []
       : await Conversation.find(filter)
-        .populate('participantIds', participantFields)
+        .populate('participantIds', getParticipantFields(req.user.role))
         .sort({ lastMessageAt: -1, _id: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
@@ -571,7 +586,7 @@ const getConversation = async (req, res, next) => {
     const conversation = await Conversation.findOne(filter);
     if (!conversation) return res.status(404).json({ success: false, message: 'Conversation not found.' });
     const counterpartId = conversation.participantIds.find((participantId) => !participantId.equals(req.user._id));
-    const counterpart = await User.findById(counterpartId).select('role');
+    const counterpart = await User.findById(counterpartId).select('role isDeleted');
     if (!counterpart || (req.user.isActive === false && counterpart.role !== 'admin')) {
       return res.status(404).json({ success: false, message: 'Conversation not found.' });
     }
@@ -588,7 +603,7 @@ const getConversation = async (req, res, next) => {
         { 'read.recipientId': req.user._id, 'read.readAt': null },
       ],
     });
-    const updated = await Conversation.findOne(filter).populate('participantIds', participantFields).lean();
+    const updated = await Conversation.findOne(filter).populate('participantIds', getParticipantFields(req.user.role)).lean();
     if (!updated) return res.status(404).json({ success: false, message: 'Conversation not found.' });
     if (['admin', 'user'].includes(req.user.role) && counterpart.role === 'owner') {
       const [conversationWithSalonDetails] = await addOwnerSalonDetails(
@@ -660,8 +675,8 @@ const sendConversationMessage = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'That message is no longer available to reply to.' });
     }
     const recipientId = conversation.participantIds.find((id) => !id.equals(req.user._id));
-    const recipient = await User.findById(recipientId).select('_id isActive role');
-    if (!recipient) return res.status(404).json({ success: false, message: 'The other account is unavailable.' });
+    const recipient = await User.findById(recipientId).select('_id isActive isDeleted role');
+    if (!recipient || (recipient.isDeleted && req.user.role !== 'admin')) return res.status(404).json({ success: false, message: 'The other account is unavailable.' });
     if ((req.user.isActive === false && recipient.role !== 'admin') ||
       (!recipient.isActive && req.user.role !== 'admin')) {
       return res.status(404).json({ success: false, message: 'The other account is unavailable.' });
@@ -718,20 +733,28 @@ const deleteConversationMessage = async (req, res, next) => {
     if (!conversation) return res.status(404).json({ success: false, message: 'Message not found.' });
     const message = conversation.messages.find((item) => item._id.equals(messageId));
     if (!message) return res.status(404).json({ success: false, message: 'Message not found.' });
-    if (!message.senderId.equals(req.user._id)) {
+    if (!message.senderId.equals(req.user._id) && req.user.role !== 'admin') {
       return res.status(403).json({ success: false, message: 'You can only delete messages you sent.' });
     }
     const counterpartId = conversation.participantIds.find((participantId) => !participantId.equals(req.user._id));
-    const counterpart = await User.findById(counterpartId).select('role');
+    const counterpart = await User.findById(counterpartId).select('role isDeleted');
     if (!counterpart || (req.user.isActive === false && counterpart.role !== 'admin')) {
       return res.status(404).json({ success: false, message: 'Message not found.' });
+    }
+    if (counterpart.isDeleted && req.user.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Chat actions are disabled because the other account was deleted.' });
     }
 
     const result = await Conversation.updateOne(
       {
         _id: conversationId,
         participantIds: req.user._id,
-        messages: { $elemMatch: { _id: messageId, senderId: req.user._id } },
+        messages: {
+          $elemMatch: {
+            _id: messageId,
+            ...(req.user.role === 'admin' ? {} : { senderId: req.user._id }),
+          },
+        },
       },
       [
         {

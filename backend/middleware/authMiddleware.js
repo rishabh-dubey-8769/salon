@@ -27,7 +27,14 @@ const restrictBlockedAccounts = async (req, res, next) => {
     if (!mongoose.isValidObjectId(payload.sub)) return next();
     const user = await User.findById(payload.sub);
     if (!user) return next();
-    if (user.isActive) {
+    if (user.isDeleted) {
+      return res.status(401).json({
+        success: false,
+        code: 'ACCOUNT_DELETED',
+        message: 'This account has been permanently deleted.',
+      });
+    }
+    if (user.isActive && !user.isDeleted) {
       req.user = user;
       return next();
     }
@@ -47,6 +54,9 @@ const restrictBlockedAccounts = async (req, res, next) => {
 };
 
 const protect = async (req, res, next) => {
+  if (req.user?.isDeleted) {
+    return res.status(401).json({ success: false, code: 'ACCOUNT_DELETED', message: 'This account has been permanently deleted.' });
+  }
   if (req.user) return next();
   const authorization = req.headers.authorization;
   const token = authorization?.startsWith('Bearer ')
@@ -58,7 +68,7 @@ const protect = async (req, res, next) => {
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET);
     const user = await User.findById(payload.sub);
-    if (!user || !user.isActive) {
+    if (!user || !user.isActive || user.isDeleted) {
       return res.status(401).json({ success: false, message: 'Session is no longer valid.' });
     }
     req.user = user;
@@ -82,7 +92,7 @@ const optionalProtect = async (req, _res, next) => {
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET);
     const user = await User.findById(payload.sub);
-    if (user?.isActive) req.user = user;
+    if (user?.isActive && !user.isDeleted) req.user = user;
     return next();
   } catch (error) {
     if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError') return next();

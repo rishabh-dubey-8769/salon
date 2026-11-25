@@ -13,6 +13,18 @@ const adminBroadcastHistoryEntrySchema = new mongoose.Schema(
   { versionKey: false }
 );
 
+const deletedAccountSnapshotSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, maxlength: 80 },
+    email: { type: String, maxlength: 254 },
+    uid: { type: String, maxlength: 32 },
+    role: { type: String, enum: ['user', 'owner'], required: true },
+    createdAt: { type: Date },
+    deletedAt: { type: Date, required: true },
+  },
+  { _id: false, versionKey: false }
+);
+
 const userSchema = new mongoose.Schema(
   {
     uid: { type: String, unique: true, sparse: true, immutable: true, match: /^[ACS]\d{24}$/ },
@@ -35,6 +47,9 @@ const userSchema = new mongoose.Schema(
     walletCredits: { type: Number, min: 0, default: 0 },
     adminBroadcastHistory: { type: [adminBroadcastHistoryEntrySchema], default: [], select: false },
     isActive: { type: Boolean, default: true },
+    isDeleted: { type: Boolean, default: false, index: true },
+    deletedAt: { type: Date },
+    deletedAccountSnapshot: { type: deletedAccountSnapshotSchema, select: false },
   },
   { timestamps: true, versionKey: false }
 );
@@ -51,6 +66,7 @@ userSchema.set('toJSON', {
     delete value._id;
     delete value.passwordHash;
     delete value.uid;
+    delete value.deletedAccountSnapshot;
     return value;
   },
 });

@@ -24,6 +24,8 @@ const salonSchema = new mongoose.Schema(
     isOpen: { type: Boolean, default: false },
     isApproved: { type: Boolean, default: false, index: true },
     isActive: { type: Boolean, default: true },
+    isDeleted: { type: Boolean, default: false, index: true },
+    deletedAt: { type: Date },
     queuePaused: { type: Boolean, default: false },
     queueCounter: { type: Number, default: 0 },
     blockedCustomerIds: {

@@ -110,7 +110,7 @@ const createBooking = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Choose a valid appointment date today or later.' });
     }
 
-    const salon = await Salon.findOne({ _id: salonId, isApproved: true, isActive: true, isOpen: true, queuePaused: false })
+    const salon = await Salon.findOne({ _id: salonId, isApproved: true, isActive: true, isOpen: true, queuePaused: false, isDeleted: { $ne: true } })
       .select('+blockedCustomerIds');
     if (!salon) return res.status(400).json({ success: false, message: 'This salon is closed or not accepting online bookings.' });
     if (salon.ownerId && await User.exists({ _id: salon.ownerId, role: 'owner', isActive: false })) {
@@ -149,6 +149,7 @@ const createBooking = async (req, res, next) => {
         city: salon.city,
         address: salon.address,
       },
+      customerSnapshot: { name: req.user.name },
       services: chosenServices.map((service) => ({
         name: service.name,
         category: service.category,
@@ -313,14 +314,15 @@ const getUserBookings = async (req, res, next) => {
     const limit = paginated
       ? Math.min(50, Math.max(1, Number.parseInt(req.query.limit, 10) || 10))
       : 50;
-    let bookingsQuery = Booking.find({ userId: req.user.id })
+    const customerBookingsQuery = { userId: req.user.id, deletedForCustomers: { $ne: true } };
+    let bookingsQuery = Booking.find(customerBookingsQuery)
       .populate('salonId', 'name address city phone')
       .sort({ createdAt: -1 })
       .limit(limit);
     if (paginated) bookingsQuery = bookingsQuery.skip((page - 1) * limit);
     const [bookings, total] = await Promise.all([
       bookingsQuery,
-      Booking.countDocuments({ userId: req.user.id }),
+      Booking.countDocuments(customerBookingsQuery),
     ]);
     const currentBookings = await Promise.all(bookings.map(async (booking) => {
       if (
@@ -434,12 +436,14 @@ const getBookingHistory = async (req, res, next) => {
     const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
     const query = {};
     if (isCustomer) query.userId = req.user._id;
+    if (isCustomer) query.deletedForCustomers = { $ne: true };
     if (req.user.role === 'owner') {
       const ownerSalons = await Salon.find({ ownerId: req.user._id }).select('_id').lean();
       if (!ownerSalons.length) {
         return res.json({ success: true, bookings: [], page, pages: 1, total: 0 });
       }
       query.salonId = { $in: ownerSalons.map((salon) => salon._id) };
+      query.deletedForSalonOwners = { $ne: true };
     }
     if (status) query.status = status;
 
@@ -487,18 +491,18 @@ const getBookingHistory = async (req, res, next) => {
     }
 
     let bookingsQuery = Booking.find(query)
-      .populate('salonId', 'name city address ownerId')
+      .populate({ path: 'salonId', select: 'name city address ownerId isDeleted deletedAt', populate: { path: 'ownerId', select: 'name isDeleted deletedAt' } })
       .sort({ createdAt: -1, _id: -1 })
       .skip((page - 1) * limit)
       .limit(limit);
     if (!isCustomer) {
       const customerFields = req.user.role === 'admin'
-        ? 'uid name email phone contactPhone'
-        : 'name email';
+        ? 'uid name email phone contactPhone isDeleted deletedAt +deletedAccountSnapshot'
+        : 'name email isDeleted deletedAt';
       bookingsQuery = bookingsQuery.populate('userId', customerFields);
     }
     if (req.user.role === 'admin') {
-      bookingsQuery = bookingsQuery.populate({ path: 'salonId', select: 'name city address ownerId', populate: { path: 'ownerId', select: 'uid name email' } });
+      bookingsQuery = bookingsQuery.populate({ path: 'salonId', select: 'name city address ownerId isDeleted deletedAt', populate: { path: 'ownerId', select: 'uid name email isDeleted deletedAt +deletedAccountSnapshot' } });
     }
     const [bookings, total] = await Promise.all([
       bookingsQuery.lean(),
@@ -524,7 +528,7 @@ const getSalonQueue = async (req, res, next) => {
     if (!mongoose.isValidObjectId(req.params.salonId)) {
       return res.status(400).json({ success: false, message: 'Invalid salon id.' });
     }
-    const salon = await Salon.findOne({ _id: req.params.salonId, ownerId: req.user.id })
+    const salon = await Salon.findOne({ _id: req.params.salonId, ownerId: req.user.id, isDeleted: { $ne: true } })
       .select('+blockedCustomerIds');
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
     const queue = await refreshWaitEstimates(salon._id);
@@ -577,7 +581,7 @@ const getSalonCalendar = async (req, res, next) => {
     if (!match || Number(match[2]) < 1 || Number(match[2]) > 12) {
       return res.status(400).json({ success: false, message: 'Month must be a valid YYYY-MM value.' });
     }
-    const salon = await Salon.findOne({ _id: req.params.salonId, ownerId: req.user.id }).select('_id').lean();
+    const salon = await Salon.findOne({ _id: req.params.salonId, ownerId: req.user.id, isDeleted: { $ne: true } }).select('_id').lean();
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
 
     const year = Number(match[1]);
@@ -625,7 +629,7 @@ const updateQueueBooking = async (req, res, next) => {
     }
     const booking = await Booking.findById(req.params.id);
     if (!booking) return res.status(404).json({ success: false, message: 'Booking not found.' });
-    const salon = await Salon.findOne({ _id: booking.salonId, ownerId: req.user.id });
+    const salon = await Salon.findOne({ _id: booking.salonId, ownerId: req.user.id, isDeleted: { $ne: true } });
     if (!salon) return res.status(403).json({ success: false, message: 'This booking does not belong to your salon.' });
     const allowed = status === 'in_service'
       ? booking.status === 'waiting'
@@ -726,7 +730,7 @@ const retryBookingRejectionEmail = async (req, res, next) => {
     }
     const booking = await Booking.findOne({ _id: req.params.id, status: 'rejected' });
     if (!booking) return res.status(404).json({ success: false, message: 'Rejected booking not found.' });
-    const salon = await Salon.findOne({ _id: booking.salonId, ownerId: req.user.id });
+    const salon = await Salon.findOne({ _id: booking.salonId, ownerId: req.user.id, isDeleted: { $ne: true } });
     if (!salon) return res.status(403).json({ success: false, message: 'This booking does not belong to your salon.' });
     const customer = await User.findById(booking.userId).select('name email');
     if (!customer?.email) {

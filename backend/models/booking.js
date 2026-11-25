@@ -12,6 +12,16 @@ const bookingSchema = new mongoose.Schema(
       city: { type: String },
       address: { type: String },
       phone: { type: String },
+      ownerName: { type: String },
+      ownerDeleted: { type: Boolean, default: false },
+      ownerDeletedAt: { type: Date },
+      isDeleted: { type: Boolean, default: false },
+      deletedAt: { type: Date },
+    },
+    customerSnapshot: {
+      name: { type: String },
+      isDeleted: { type: Boolean, default: false },
+      deletedAt: { type: Date },
     },
     services: {
       type: [
@@ -47,6 +57,10 @@ const bookingSchema = new mongoose.Schema(
       default: 'pending_payment',
       index: true,
     },
+    deletedForCustomers: { type: Boolean, default: false, index: true },
+    deletedForCustomersAt: { type: Date },
+    deletedForSalonOwners: { type: Boolean, default: false, index: true },
+    deletedForSalonOwnersAt: { type: Date },
     estimatedWaitMinutes: { type: Number, min: 0, default: 0 },
     startedAt: { type: Date },
     completedAt: { type: Date },

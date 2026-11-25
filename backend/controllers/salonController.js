@@ -53,7 +53,7 @@ const getSalons = async (req, res, next) => {
         return res.status(400).json({ success: false, message: `${label} must be a non-negative number.` });
       }
     }
-    const query = { isApproved: true, isActive: true };
+    const query = { isApproved: true, isActive: true, isDeleted: { $ne: true } };
     const blockedOwnerIds = await User.find({ role: 'owner', isActive: false }).distinct('_id');
     if (blockedOwnerIds.length) query.ownerId = { $nin: blockedOwnerIds };
     if (openNow === 'true') query.isOpen = true;
@@ -224,7 +224,7 @@ const rateSalon = async (req, res, next) => {
     if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
       return res.status(400).json({ success: false, message: 'Choose a whole-star rating from 1 to 5.' });
     }
-    const salon = await Salon.findOne({ _id: req.params.id, isApproved: true, isActive: true }).select('_id ownerId');
+    const salon = await Salon.findOne({ _id: req.params.id, isApproved: true, isActive: true, isDeleted: { $ne: true } }).select('_id ownerId');
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
     if (salon.ownerId && await User.exists({ _id: salon.ownerId, role: 'owner', isActive: false })) {
       return res.status(404).json({ success: false, message: 'Salon not found.' });
@@ -259,7 +259,7 @@ const getSalonById = async (req, res, next) => {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({ success: false, message: 'Invalid salon id.' });
     }
-    const salon = await Salon.findOne({ _id: req.params.id, isApproved: true, isActive: true });
+    const salon = await Salon.findOne({ _id: req.params.id, isApproved: true, isActive: true, isDeleted: { $ne: true } });
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
     if (salon.ownerId && await User.exists({ _id: salon.ownerId, role: 'owner', isActive: false })) {
       return res.status(404).json({ success: false, message: 'Salon not found.' });
@@ -304,7 +304,7 @@ const createSalon = async (req, res, next) => {
       { new: true, runValidators: true }
     );
     if (!owner) return res.status(404).json({ success: false, message: 'Salon owner account not found.' });
-    await Salon.updateMany({ ownerId: req.user.id }, { $set: { phone: normalizedPhone } });
+    await Salon.updateMany({ ownerId: req.user.id, isDeleted: { $ne: true } }, { $set: { phone: normalizedPhone } });
     try {
       await notifyAdminsOfPendingSalon(salon);
     } catch (error) {
@@ -344,7 +344,7 @@ const updateMySalon = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Provide valid salon details, coordinates, and at least one service.' });
     }
 
-    const salon = await Salon.findOne({ _id: req.params.id, ownerId: req.user.id });
+    const salon = await Salon.findOne({ _id: req.params.id, ownerId: req.user.id, isDeleted: { $ne: true } });
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
 
     const existingServices = new Map(salon.services.map((service) => [service._id.toString(), service]));
@@ -384,7 +384,7 @@ const updateMySalon = async (req, res, next) => {
     if (Object.hasOwn(req.body, 'image')) salon.image = image || undefined;
     if (Object.hasOwn(req.body, 'images')) salon.images = images;
     await salon.save();
-    await Salon.updateMany({ ownerId: req.user.id }, { $set: { phone: normalizedPhone } });
+    await Salon.updateMany({ ownerId: req.user.id, isDeleted: { $ne: true } }, { $set: { phone: normalizedPhone } });
     const ownerUpdates = { contactPhone: normalizedPhone };
     if (Object.hasOwn(req.body, 'ownerName')) ownerUpdates.name = ownerName.trim();
     const owner = await User.findByIdAndUpdate(
@@ -406,7 +406,7 @@ const updateMySalon = async (req, res, next) => {
 
 const getMySalons = async (req, res, next) => {
   try {
-    const salons = await Salon.find({ ownerId: req.user.id }).sort({ createdAt: -1 });
+    const salons = await Salon.find({ ownerId: req.user.id, isDeleted: { $ne: true } }).sort({ createdAt: -1 });
     return res.json({ success: true, salons });
   } catch (error) {
     return next(error);
@@ -420,7 +420,7 @@ const setOpenStatus = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'isOpen must be true or false.' });
     }
     const salon = await Salon.findOneAndUpdate(
-      { _id: req.params.id, ownerId: req.user.id },
+      { _id: req.params.id, ownerId: req.user.id, isDeleted: { $ne: true } },
       { isOpen },
       { new: true, runValidators: true }
     );
@@ -440,9 +440,9 @@ const setCustomerBlock = async (req, res, next) => {
     if (typeof blocked !== 'boolean') {
       return res.status(400).json({ success: false, message: 'Choose whether to block or unblock this customer.' });
     }
-    const customer = await User.findOne({ _id: req.params.customerId, role: 'user' }).select('_id');
+    const customer = await User.findOne({ _id: req.params.customerId, role: 'user', isDeleted: { $ne: true } }).select('_id');
     if (!customer) return res.status(404).json({ success: false, message: 'Customer not found.' });
-    const salon = await Salon.findOne({ _id: req.params.id, ownerId: req.user.id });
+    const salon = await Salon.findOne({ _id: req.params.id, ownerId: req.user.id, isDeleted: { $ne: true } });
     if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
 
     if (blocked) {

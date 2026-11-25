@@ -15,6 +15,8 @@ const {
 const { pruneNotificationHistoryForRole } = require('../utils/notificationRetention');
 const Notification = require('../models/notification');
 const { notifyOwnerOfSalonApproval } = require('../utils/salonNotifications');
+const Rating = require('../models/rating');
+const PushSubscription = require('../models/pushSubscription');
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const isNumericInput = (value) =>
@@ -30,6 +32,51 @@ const isDateOnly = (value) => {
   const date = new Date(`${value}T00:00:00.000Z`);
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 };
+const accountDeletionUpdate = (account, deletedAt) => ({
+  $set: {
+    name: 'Deleted account',
+    isActive: false,
+    isDeleted: true,
+    deletedAt,
+    activeBookingCount: 0,
+    walletCredits: 0,
+    deletedAccountSnapshot: {
+      name: account.name,
+      email: account.email,
+      uid: account.uid,
+      role: account.role,
+      createdAt: account.createdAt,
+      deletedAt,
+    },
+  },
+  $unset: {
+    email: '',
+    uid: '',
+    phone: '',
+    contactPhone: '',
+    passwordHash: '',
+    gender: '',
+    dateOfBirth: '',
+    profileImage: '',
+    location: '',
+    adminBroadcastHistory: '',
+  },
+});
+const preserveSalonBookingHistory = async (salon, ownerName, deletedAt, ownerDeleted = false) => Booking.updateMany(
+  { salonId: salon._id },
+  {
+    $set: {
+      'salonSnapshot.id': salon._id.toString(),
+      'salonSnapshot.name': salon.name,
+      'salonSnapshot.phone': '',
+      'salonSnapshot.ownerName': ownerName || '',
+      'salonSnapshot.ownerDeleted': ownerDeleted,
+      'salonSnapshot.ownerDeletedAt': ownerDeleted ? deletedAt : null,
+      'salonSnapshot.isDeleted': true,
+      'salonSnapshot.deletedAt': deletedAt,
+    },
+  }
+);
 const containsSearchText = (field, search) => ({
   $expr: {
     $gte: [
@@ -75,7 +122,7 @@ const downloadReport = async (req, res, next) => {
 
 const getPendingSalons = async (_req, res, next) => {
   try {
-    const salons = await Salon.find({ isApproved: false })
+    const salons = await Salon.find({ isApproved: false, isDeleted: { $ne: true } })
       .populate('ownerId', 'name email uid phone')
       .sort({ createdAt: -1 })
       .lean();
@@ -97,7 +144,7 @@ const setSalonApproval = async (req, res, next) => {
     let newlyApproved = false;
     if (req.body.isApproved) {
       salon = await Salon.findOneAndUpdate(
-        { _id: req.params.id, isApproved: { $ne: true } },
+        { _id: req.params.id, isApproved: { $ne: true }, isDeleted: { $ne: true } },
         { $set: { isApproved: true } },
         { new: true, runValidators: true }
       );
@@ -105,12 +152,12 @@ const setSalonApproval = async (req, res, next) => {
       if (!salon) salon = await Salon.findById(req.params.id);
     } else {
       salon = await Salon.findByIdAndUpdate(
-        req.params.id,
+        { _id: req.params.id, isDeleted: { $ne: true } },
         { isApproved: false },
         { new: true, runValidators: true }
       );
     }
-    if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
+    if (!salon || salon.isDeleted) return res.status(404).json({ success: false, message: 'Active salon not found.' });
     if (newlyApproved) {
       try {
         await notifyOwnerOfSalonApproval(salon);
@@ -128,6 +175,8 @@ const getCustomers = async (req, res, next) => {
   try {
     const { page, limit, skip } = pagination(req.query);
     const query = { role: 'user' };
+    if (req.query.deleted === 'true') query.isDeleted = true;
+    else query.isDeleted = { $ne: true };
     if (req.query.search) {
       const rawSearch = String(req.query.search).trim().slice(0, 100);
       const search = escapeRegex(rawSearch);
@@ -143,17 +192,35 @@ const getCustomers = async (req, res, next) => {
         containsSearchText('name', normalizedSearch),
         containsSearchText('email', normalizedSearch),
       ];
+      if (query.isDeleted === true) {
+        query.$or.push(
+          { 'deletedAccountSnapshot.name': { $regex: search, $options: 'i' } },
+          { 'deletedAccountSnapshot.email': { $regex: search, $options: 'i' } },
+          { 'deletedAccountSnapshot.uid': { $regex: search, $options: 'i' } }
+        );
+      }
     }
     if (req.query.active === 'true') query.isActive = true;
     if (req.query.active === 'false') query.isActive = false;
     const [customers, total] = await Promise.all([
-      User.find(query).select('uid name email phone contactPhone role gender dateOfBirth location isActive walletCredits createdAt updatedAt').sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+      User.find(query)
+        .select('uid name email phone contactPhone role gender dateOfBirth location isActive isDeleted deletedAt +deletedAccountSnapshot walletCredits createdAt updatedAt')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
       User.countDocuments(query),
     ]);
     return res.json({
       success: true,
-      customers: customers.map(({ _id, ...customer }) => ({
+      customers: customers.map(({ _id, deletedAccountSnapshot, ...customer }) => ({
         ...customer,
+        ...(customer.isDeleted && deletedAccountSnapshot ? {
+          name: deletedAccountSnapshot.name,
+          email: deletedAccountSnapshot.email || '',
+          uid: deletedAccountSnapshot.uid || '',
+          accountCreatedAt: deletedAccountSnapshot.createdAt || customer.createdAt,
+        } : {}),
         id: _id.toString(),
       })),
       page,
@@ -167,7 +234,7 @@ const getCustomers = async (req, res, next) => {
 
 const getCustomerOptions = async (_req, res, next) => {
   try {
-    const customers = await User.find({ role: { $in: ['user', 'owner'] } })
+    const customers = await User.find({ role: { $in: ['user', 'owner'] }, isDeleted: { $ne: true } })
       .select('uid name email role')
       .sort({ name: 1 })
       .lean();
@@ -185,7 +252,7 @@ const updateCustomer = async (req, res, next) => {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid customer id.' });
     if (req.params.id === req.user.id) return res.status(403).json({ success: false, message: 'You cannot edit or block your own admin account here.' });
     const customer = await User.findById(req.params.id);
-    if (!customer || customer.role === 'admin') return res.status(404).json({ success: false, message: 'Customer not found.' });
+    if (!customer || customer.role === 'admin' || customer.isDeleted) return res.status(404).json({ success: false, message: 'Customer not found.' });
     const wasActive = customer.isActive !== false;
 
     const { name, email, phone, contactPhone, gender, dateOfBirth, location, role, isActive } = req.body;
@@ -300,11 +367,28 @@ const deleteCustomer = async (req, res, next) => {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid customer id.' });
     if (req.params.id === req.user.id) return res.status(403).json({ success: false, message: 'You cannot delete your own admin account.' });
     const customer = await User.findById(req.params.id);
-    if (!customer || customer.role === 'admin') return res.status(404).json({ success: false, message: 'Customer not found.' });
-    if (await Booking.exists({ userId: customer._id })) return res.status(409).json({ success: false, message: 'This account has booking history and cannot be permanently deleted. Block it instead to preserve records.' });
-    if (await Salon.exists({ ownerId: customer._id })) return res.status(409).json({ success: false, message: 'This account owns salons and cannot be permanently deleted. Block it instead.' });
-    await User.deleteOne({ _id: customer._id, role: { $ne: 'admin' } });
-    return res.json({ success: true, message: 'Customer permanently deleted.' });
+    if (!customer || customer.role !== 'user' || customer.isDeleted) return res.status(404).json({ success: false, message: 'Active customer not found.' });
+    const deletedAt = new Date();
+    const result = await User.updateOne(
+      { _id: customer._id, role: 'user', isDeleted: { $ne: true } },
+      accountDeletionUpdate(customer, deletedAt)
+    );
+    if (!result.modifiedCount) return res.status(409).json({ success: false, message: 'This account has already been deleted.' });
+    await Booking.updateMany(
+      { userId: customer._id },
+      { $set: { customerSnapshot: { name: customer.name, isDeleted: true, deletedAt } } }
+    );
+    await PushSubscription.deleteMany({ userId: customer._id });
+    if (req.body.deleteEverything === true) {
+      await Promise.all([
+        Notification.deleteMany({ userId: customer._id }),
+        Rating.deleteMany({ userId: customer._id }),
+      ]);
+    }
+    return res.json({
+      success: true,
+      message: `Customer account permanently deleted. ${req.body.deleteEverything === true ? 'Related notifications and ratings were removed; ' : ''}booking and chat history is retained with a deleted-account marker.`,
+    });
   } catch (error) {
     return next(error);
   }
@@ -314,19 +398,26 @@ const getManagedSalons = async (req, res, next) => {
   try {
     const { page, limit, skip } = pagination(req.query);
     const query = {};
+    if (req.query.deleted === 'true') {
+      query.isDeleted = true;
+    } else {
+      query.isDeleted = { $ne: true };
+      const deletedOwners = await User.find({ role: 'owner', isDeleted: true }).select('_id').lean();
+      if (deletedOwners.length) query.ownerId = { $nin: deletedOwners.map(({ _id }) => _id) };
+    }
     if (req.query.search) {
       const rawSearch = String(req.query.search).trim().slice(0, 100);
       const search = escapeRegex(rawSearch);
       const normalizedSearch = normalizeSearchText(rawSearch);
       const ownerQuery = /^[sS]\d{1,24}$/.test(rawSearch)
-        ? { role: 'owner', ...accountUidQuery(rawSearch) }
-        : { role: 'owner' };
-      const owners = await User.find(ownerQuery).select('_id name email uid').lean();
+        ? { role: 'owner', ...accountUidQuery(rawSearch), ...(req.query.deleted === 'true' ? { isDeleted: true } : { isDeleted: { $ne: true } }) }
+        : { role: 'owner', ...(req.query.deleted === 'true' ? { isDeleted: true } : { isDeleted: { $ne: true } }) };
+      const owners = await User.find(ownerQuery).select('_id name email uid +deletedAccountSnapshot').lean();
       const matchingOwnerIds = owners
         .filter((owner) =>
-          textIncludesSearch(owner.name, normalizedSearch) ||
-          textIncludesSearch(owner.email, normalizedSearch) ||
-          textIncludesSearch(owner.uid, normalizedSearch)
+          textIncludesSearch(owner.deletedAccountSnapshot?.name || owner.name, normalizedSearch) ||
+          textIncludesSearch(owner.deletedAccountSnapshot?.email || owner.email, normalizedSearch) ||
+          textIncludesSearch(owner.deletedAccountSnapshot?.uid || owner.uid, normalizedSearch)
         )
         .map((owner) => owner._id);
       query.$or = [
@@ -351,14 +442,41 @@ const getManagedSalons = async (req, res, next) => {
     if (req.query.open === 'false') query.isOpen = false;
     const [salons, total] = await Promise.all([
       Salon.find(query)
-        .populate('ownerId', 'name email uid phone createdAt updatedAt isActive')
+        .populate('ownerId', 'name email uid phone createdAt updatedAt isActive isDeleted deletedAt +deletedAccountSnapshot')
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
       Salon.countDocuments(query),
     ]);
-    return res.json({ success: true, salons, page, pages: Math.ceil(total / limit), total });
+    const activeOwnerIds = [...new Set(salons
+      .filter((salon) => salon.ownerId && !salon.ownerId.isDeleted)
+      .map((salon) => salon.ownerId._id.toString()))];
+    const ownerCounts = activeOwnerIds.length
+      ? await Salon.aggregate([
+        { $match: { ownerId: { $in: activeOwnerIds.map((id) => new mongoose.Types.ObjectId(id)) }, isDeleted: { $ne: true } } },
+        { $group: { _id: '$ownerId', count: { $sum: 1 } } },
+      ])
+      : [];
+    const countByOwner = new Map(ownerCounts.map(({ _id, count }) => [_id.toString(), count]));
+    return res.json({
+      success: true,
+      salons: salons.map((salon) => salon.ownerId ? ({
+        ...salon,
+        ownerId: {
+          ...salon.ownerId,
+          ...(salon.ownerId.isDeleted && salon.ownerId.deletedAccountSnapshot ? {
+            name: salon.ownerId.deletedAccountSnapshot.name,
+            email: salon.ownerId.deletedAccountSnapshot.email || '',
+            uid: salon.ownerId.deletedAccountSnapshot.uid || '',
+          } : {}),
+          salonCount: countByOwner.get(salon.ownerId._id.toString()) || 0,
+        },
+      }) : salon),
+      page,
+      pages: Math.ceil(total / limit),
+      total,
+    });
   } catch (error) {
     return next(error);
   }
@@ -366,7 +484,10 @@ const getManagedSalons = async (req, res, next) => {
 
 const getSalonOptions = async (_req, res, next) => {
   try {
-    const salons = await Salon.find({})
+    const deletedOwners = await User.find({ role: 'owner', isDeleted: true }).select('_id').lean();
+    const salonQuery = { isDeleted: { $ne: true } };
+    if (deletedOwners.length) salonQuery.ownerId = { $nin: deletedOwners.map(({ _id }) => _id) };
+    const salons = await Salon.find(salonQuery)
       .select('name city ownerId services.name services.category')
       .populate('ownerId', 'name email uid')
       .sort({ name: 1 })
@@ -389,7 +510,7 @@ const getSalonOptions = async (_req, res, next) => {
 const createManagedSalon = async (req, res, next) => {
   try {
     const { ownerId, name, city, address, phone = '', lat, lng, pinCode = '', services } = req.body;
-    if (!mongoose.isValidObjectId(ownerId) || !await User.exists({ _id: ownerId, role: 'owner' })) {
+    if (!mongoose.isValidObjectId(ownerId) || !await User.exists({ _id: ownerId, role: 'owner', isDeleted: { $ne: true } })) {
       return res.status(400).json({ success: false, message: 'Select a valid salon-owner account.' });
     }
     if (typeof name !== 'string' || !name.trim() || name.trim().length > 100 ||
@@ -413,7 +534,7 @@ const updateManagedSalon = async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid salon id.' });
     const salon = await Salon.findById(req.params.id);
-    if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
+    if (!salon || salon.isDeleted) return res.status(404).json({ success: false, message: 'Active salon not found.' });
     const { ownerId, name, city, address, phone, lat, lng, pinCode, services, image, isActive, isApproved, isOpen } = req.body;
     const nextName = name === undefined ? salon.name : name;
     const nextCity = city === undefined ? salon.city : city;
@@ -458,7 +579,7 @@ const updateManagedSalon = async (req, res, next) => {
     if (isActive !== undefined && typeof isActive !== 'boolean') return res.status(400).json({ success: false, message: 'isActive must be true or false.' });
     if (isApproved !== undefined && typeof isApproved !== 'boolean') return res.status(400).json({ success: false, message: 'isApproved must be true or false.' });
     if (isOpen !== undefined && typeof isOpen !== 'boolean') return res.status(400).json({ success: false, message: 'isOpen must be true or false.' });
-    if (ownerId !== undefined && (!mongoose.isValidObjectId(ownerId) || !await User.exists({ _id: ownerId, role: 'owner' }))) {
+    if (ownerId !== undefined && (!mongoose.isValidObjectId(ownerId) || !await User.exists({ _id: ownerId, role: 'owner', isDeleted: { $ne: true } }))) {
       return res.status(400).json({ success: false, message: 'Select a valid salon-owner account.' });
     }
     salon.name = nextName.trim();
@@ -496,26 +617,146 @@ const deleteManagedSalon = async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid salon id.' });
     const salon = await Salon.findById(req.params.id);
-    if (!salon) return res.status(404).json({ success: false, message: 'Salon not found.' });
-    const retainedBookings = await Booking.countDocuments({ salonId: salon._id });
-    await Booking.updateMany(
-      { salonId: salon._id, 'salonSnapshot.id': { $exists: false } },
+    if (!salon || salon.isDeleted) return res.status(404).json({ success: false, message: 'Active salon not found.' });
+    if (req.body.deleteOwnerAccount === true) {
+      return res.status(400).json({ success: false, message: 'Delete the owner account using the owner deletion action.' });
+    }
+    const activeSalonCount = await Salon.countDocuments({ ownerId: salon.ownerId, isDeleted: { $ne: true } });
+    if (activeSalonCount <= 1) {
+      return res.status(409).json({ success: false, message: 'This is the owner’s only salon. Delete the owner account to remove it.' });
+    }
+    const owner = salon.ownerId ? await User.findById(salon.ownerId).select('name') : null;
+    const deletedAt = new Date();
+    await preserveSalonBookingHistory(salon, owner?.name, deletedAt);
+    await Salon.updateOne(
+      { _id: salon._id, isDeleted: { $ne: true } },
       {
         $set: {
-          salonSnapshot: {
-            id: salon._id.toString(),
-            name: salon.name,
-            city: salon.city,
-            address: salon.address,
-            phone: salon.phone || '',
-          },
+          isDeleted: true,
+          deletedAt,
+          isActive: false,
+          isApproved: false,
+          isOpen: false,
+          queuePaused: true,
+          services: [],
+          images: [],
+          image: '',
+          phone: '',
+          address: '',
+          city: '',
+          lat: 0,
+          lng: 0,
+          pinCode: '',
+          blockedCustomerIds: [],
         },
       }
     );
-    await Salon.deleteOne({ _id: salon._id });
+    if (req.body.deleteEverything === true) {
+      await Promise.all([
+        Rating.deleteMany({ salonId: salon._id }),
+        ...(salon.ownerId
+          ? [Notification.deleteMany({ userId: salon.ownerId, 'details.salonName': salon.name })]
+          : []),
+      ]);
+    }
     return res.json({
       success: true,
-      message: `Salon profile permanently deleted. ${retainedBookings} booking record${retainedBookings === 1 ? '' : 's'} retained as history.`,
+      message: 'Salon profile deleted. Booking history remains available to customers and the owner with a deleted-salon marker.',
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const deleteManagedOwner = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid owner id.' });
+    if (req.params.id === req.user.id) return res.status(403).json({ success: false, message: 'You cannot delete your own admin account.' });
+    const owner = await User.findOne({ _id: req.params.id, role: 'owner', isDeleted: { $ne: true } });
+    if (!owner) return res.status(404).json({ success: false, message: 'Active salon owner not found.' });
+    const salons = await Salon.find({ ownerId: owner._id, isDeleted: { $ne: true } }).select('_id name').lean();
+    const deletedAt = new Date();
+    for (const salon of salons) await preserveSalonBookingHistory(salon, owner.name, deletedAt, true);
+    await Salon.updateMany(
+      { ownerId: owner._id, isDeleted: { $ne: true } },
+      {
+        $set: {
+          isDeleted: true,
+          deletedAt,
+          isActive: false,
+          isApproved: false,
+          isOpen: false,
+          queuePaused: true,
+          services: [],
+          images: [],
+          image: '',
+          phone: '',
+          address: '',
+          city: '',
+          lat: 0,
+          lng: 0,
+          pinCode: '',
+          blockedCustomerIds: [],
+        },
+      }
+    );
+    const result = await User.updateOne(
+      { _id: owner._id, role: 'owner', isDeleted: { $ne: true } },
+      accountDeletionUpdate(owner, deletedAt)
+    );
+    if (!result.modifiedCount) return res.status(409).json({ success: false, message: 'This owner account has already been deleted.' });
+    await Promise.all([
+      PushSubscription.deleteMany({ userId: owner._id }),
+      ...(req.body.deleteEverything === true
+        ? [
+          Rating.deleteMany({ salonId: { $in: salons.map(({ _id }) => _id) } }),
+          Notification.deleteMany({ userId: owner._id }),
+        ]
+        : []),
+    ]);
+    return res.json({
+      success: true,
+      message: `Salon owner account and ${salons.length} salon${salons.length === 1 ? '' : 's'} permanently deleted. All booking history is retained with deleted-account markers.`,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const deleteManagedBooking = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid booking id.' });
+    const { customer, salonOwner } = req.body;
+    if (typeof customer !== 'boolean' || typeof salonOwner !== 'boolean' || (!customer && !salonOwner)) {
+      return res.status(400).json({ success: false, message: 'Choose whether to delete this booking for the customer, salon owner, or both.' });
+    }
+    const booking = await Booking.findById(req.params.id).select('userId salonId deletedForCustomers deletedForSalonOwners');
+    if (!booking) return res.status(404).json({ success: false, message: 'Booking not found.' });
+
+    if (customer && salonOwner) {
+      await Promise.all([
+        Booking.deleteOne({ _id: booking._id }),
+        Notification.deleteMany({ bookingId: booking._id }),
+      ]);
+      return res.json({ success: true, permanentlyDeleted: true, message: 'Booking and all related in-app history were permanently deleted for everyone.' });
+    }
+
+    const deletedAt = new Date();
+    const changes = {};
+    if (customer) changes.deletedForCustomers = true;
+    if (customer) changes.deletedForCustomersAt = deletedAt;
+    if (salonOwner) changes.deletedForSalonOwners = true;
+    if (salonOwner) changes.deletedForSalonOwnersAt = deletedAt;
+    await Booking.updateOne({ _id: booking._id }, { $set: changes });
+    const salon = salonOwner ? await Salon.findById(booking.salonId).select('ownerId') : null;
+    const notificationOwnerId = customer ? booking.userId : salon?.ownerId;
+    if (notificationOwnerId) {
+      await Notification.deleteMany({ bookingId: booking._id, userId: notificationOwnerId });
+    }
+    return res.json({
+      success: true,
+      permanentlyDeleted: false,
+      message: `Booking history was removed from the ${customer ? 'customer' : 'salon owner'} view and retained for the other party and admin.`,
     });
   } catch (error) {
     return next(error);
@@ -579,15 +820,42 @@ const getManagedBookings = async (req, res, next) => {
     }
     const [bookings, total] = await Promise.all([
       Booking.find(query)
-        .populate('userId', 'uid name email phone contactPhone role isActive')
-        .populate({ path: 'salonId', select: 'name city isActive ownerId', populate: { path: 'ownerId', select: 'uid name' } })
+        .populate('userId', 'uid name email phone contactPhone role isActive isDeleted deletedAt +deletedAccountSnapshot')
+        .populate({ path: 'salonId', select: 'name city isActive isDeleted deletedAt ownerId', populate: { path: 'ownerId', select: 'uid name isDeleted deletedAt +deletedAccountSnapshot' } })
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
       Booking.countDocuments(query),
     ]);
-    return res.json({ success: true, bookings, page, pages: Math.ceil(total / limit), total });
+    return res.json({
+      success: true,
+      bookings: bookings.map((booking) => ({
+        ...booking,
+        userId: booking.userId?.isDeleted && booking.userId.deletedAccountSnapshot
+          ? {
+            ...booking.userId,
+            name: booking.userId.deletedAccountSnapshot.name,
+            email: booking.userId.deletedAccountSnapshot.email || '',
+            uid: booking.userId.deletedAccountSnapshot.uid || '',
+          }
+          : booking.userId,
+        salonId: booking.salonId && ({
+          ...booking.salonId,
+          ownerId: booking.salonId.ownerId?.isDeleted && booking.salonId.ownerId.deletedAccountSnapshot
+            ? {
+              ...booking.salonId.ownerId,
+              name: booking.salonId.ownerId.deletedAccountSnapshot.name,
+              email: booking.salonId.ownerId.deletedAccountSnapshot.email || '',
+              uid: booking.salonId.ownerId.deletedAccountSnapshot.uid || '',
+            }
+            : booking.salonId.ownerId,
+        }),
+      })),
+      page,
+      pages: Math.ceil(total / limit),
+      total,
+    });
   } catch (error) {
     return next(error);
   }
@@ -800,7 +1068,9 @@ module.exports = {
   createManagedSalon,
   updateManagedSalon,
   deleteManagedSalon,
+  deleteManagedOwner,
   getManagedBookings,
+  deleteManagedBooking,
   updateManagedBookingStatus,
   confirmManagedBookingPayment,
   rejectManagedBookingPayment,
