@@ -18,12 +18,12 @@ const createResponse = () => ({
   },
 });
 
-const invokeRestrictedMiddleware = async ({ method, path, isActive = false }) => {
+const invokeRestrictedMiddleware = async ({ method, path, isActive = false, isDeleted = false }) => {
   const originalFindById = User.findById;
   const originalSecret = process.env.JWT_SECRET;
   const userId = new mongoose.Types.ObjectId();
   process.env.JWT_SECRET = 'restricted-account-middleware-test-secret';
-  User.findById = async () => ({ _id: userId, role: 'user', isActive });
+  User.findById = async () => ({ _id: userId, role: 'user', isActive, isDeleted });
   const req = {
     method,
     path,
@@ -82,4 +82,15 @@ test('active authenticated accounts are attached for downstream auth middleware'
   });
   assert.equal(result.nextCalled, true);
   assert.equal(result.req.user.isActive, true);
+});
+
+test('deleted accounts cannot use restricted-account exceptions', async () => {
+  const result = await invokeRestrictedMiddleware({
+    method: 'GET',
+    path: '/api/auth/me',
+    isDeleted: true,
+  });
+  assert.equal(result.nextCalled, false);
+  assert.equal(result.res.statusCode, 401);
+  assert.equal(result.res.body.code, 'ACCOUNT_DELETED');
 });

@@ -37,7 +37,12 @@ test('a customer can rate an approved salon without a completed booking', async 
   let updateValues;
   try {
     Salon.findOne = (query) => {
-      assert.deepEqual(query, { _id: salonId.toString(), isApproved: true, isActive: true });
+      assert.deepEqual(query, {
+        _id: salonId.toString(),
+        isApproved: true,
+        isActive: true,
+        isDeleted: { $ne: true },
+      });
       return { select: async () => ({ _id: salonId }) };
     };
     Rating.findOneAndUpdate = async (query, update, options) => {

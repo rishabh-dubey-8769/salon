@@ -129,7 +129,14 @@ test('salon-owner booking history does not request or return account UIDs', asyn
       query: {},
     }, response, (error) => { throw error; });
     assert.equal(response.statusCode, 200);
-    assert.deepEqual(population, [['salonId', 'name city address ownerId'], ['userId', 'name email']]);
+    assert.deepEqual(population, [
+      [{
+        path: 'salonId',
+        select: 'name city address ownerId isDeleted deletedAt',
+        populate: { path: 'ownerId', select: 'name isDeleted deletedAt' },
+      }, undefined],
+      ['userId', 'name email isDeleted deletedAt'],
+    ]);
     assert.deepEqual(response.body.bookings, []);
   } finally {
     Booking.find = originalBookingFind;
@@ -524,7 +531,11 @@ test('owner calendar returns only paid confirmed bookings for the requested salo
       query: { month: '2028-02' },
     }, response, (error) => { throw error; });
     assert.equal(response.statusCode, 200);
-    assert.deepEqual(capturedSalonQuery, { _id: '507f1f77bcf86cd799439011', ownerId: 'owner-id' });
+    assert.deepEqual(capturedSalonQuery, {
+      _id: '507f1f77bcf86cd799439011',
+      ownerId: 'owner-id',
+      isDeleted: { $ne: true },
+    });
     assert.deepEqual(capturedQuery, {
       salonId: '507f1f77bcf86cd799439011',
       appointmentDate: { $gte: '2028-02-01', $lt: '2028-03-01' },

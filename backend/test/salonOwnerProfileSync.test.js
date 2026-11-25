@@ -87,7 +87,7 @@ test('creating a salon syncs its contact number to the owner account and existin
       update: { $set: { contactPhone: '+14155550123' } },
     });
     assert.deepEqual(salonUpdate, {
-      filter: { ownerId: ownerId.toString() },
+      filter: { ownerId: ownerId.toString(), isDeleted: { $ne: true } },
       update: { $set: { phone: '+14155550123' } },
     });
     assert.equal(adminNotifications.length, adminIds.length);
@@ -140,7 +140,11 @@ test('salon approval notifies its owner once through either admin approval path'
   };
   const notifications = [];
   Salon.findOneAndUpdate = async (filter, update) => {
-    assert.deepEqual(filter, { _id: salonId.toString(), isApproved: { $ne: true } });
+    assert.deepEqual(filter, {
+      _id: salonId.toString(),
+      isApproved: { $ne: true },
+      isDeleted: { $ne: true },
+    });
     if (salon.isApproved) return null;
     salon.isApproved = update.$set.isApproved;
     return salon;
@@ -203,7 +207,11 @@ test('salon edits sync normalized owner contact details and phone across all own
 
   try {
     Salon.findOne = async (filter) => {
-      assert.deepEqual(filter, { _id: salonId.toString(), ownerId: ownerId.toString() });
+      assert.deepEqual(filter, {
+        _id: salonId.toString(),
+        ownerId: ownerId.toString(),
+        isDeleted: { $ne: true },
+      });
       return salon;
     };
     Salon.updateMany = async (filter, update) => {
@@ -226,7 +234,7 @@ test('salon edits sync normalized owner contact details and phone across all own
     assert.equal(response.statusCode, 200);
     assert.equal(salon.phone, '+14155550123');
     assert.deepEqual(salonUpdate, {
-      filter: { ownerId: ownerId.toString() },
+      filter: { ownerId: ownerId.toString(), isDeleted: { $ne: true } },
       update: { $set: { phone: '+14155550123' } },
     });
     assert.deepEqual(ownerUpdate, {
