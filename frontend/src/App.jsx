@@ -360,6 +360,12 @@ function MessagesNavIcon({ className = '', active = false }) {
 }
 
 function ConfirmationDialog({ confirmation, onResolve }) {
+  const [selectedOptions, setSelectedOptions] = useState({});
+  useEffect(() => {
+    setSelectedOptions(Object.fromEntries(
+      (confirmation?.checkboxes || []).map(({ key, checkedByDefault }) => [key, Boolean(checkedByDefault)])
+    ));
+  }, [confirmation]);
   useEffect(() => {
     if (!confirmation) return undefined;
     const handleKeyDown = (event) => {
@@ -377,9 +383,25 @@ function ConfirmationDialog({ confirmation, onResolve }) {
       <section className="auth-dialog confirmation-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirmation-title" aria-describedby="confirmation-message">
         <h2 id="confirmation-title">{confirmation.title}</h2>
         <p id="confirmation-message">{confirmation.message}</p>
+        {!!confirmation.checkboxes?.length && <fieldset className="confirmation-options">
+          {confirmation.checkboxes.map(({ key, label }) => <label key={key}>
+            <input
+              type="checkbox"
+              checked={Boolean(selectedOptions[key])}
+              onChange={(event) => setSelectedOptions((current) => ({ ...current, [key]: event.target.checked }))}
+            />
+            <span>{label}</span>
+          </label>)}
+        </fieldset>}
         <div className="confirmation-actions">
           <button className="button button-soft" type="button" onClick={() => onResolve(false)}>{confirmation.cancelLabel}</button>
-          <button className={`button ${confirmation.danger ? 'button-confirm-danger' : 'button-primary'}`} type="button" autoFocus onClick={() => onResolve(true)}>{confirmation.confirmLabel}</button>
+          <button
+            className={`button ${confirmation.danger ? 'button-confirm-danger' : 'button-primary'}`}
+            type="button"
+            autoFocus
+            disabled={confirmation.requireOneOption && !Object.values(selectedOptions).some(Boolean)}
+            onClick={() => onResolve(true, selectedOptions)}
+          >{confirmation.confirmLabel}</button>
         </div>
       </section>
     </div>
@@ -1271,7 +1293,7 @@ function AnnouncementManager({ onChanged, userId }) {
                     ) : (
                       <>
                         <button className="button button-soft button-small" type="button" onClick={() => editAnnouncement(announcement)}>Edit</button>
-                        <button className="text-button danger-text" type="button" onClick={() => setDeletingId(announcement.id)}>Delete</button>
+                        <button className="button button-delete-action button-small" type="button" onClick={() => setDeletingId(announcement.id)}>Delete</button>
                       </>
                     )}
                   </div>
@@ -1901,12 +1923,16 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
           const salonName = booking.salonId?.name || booking.salonSnapshot?.name || 'Salon';
           const customer = booking.userId;
           const salonOwner = booking.salonId?.ownerId;
+          const salonDeleted = booking.salonId?.isDeleted || booking.salonSnapshot?.isDeleted;
+          const ownerDeleted = salonOwner?.isDeleted || booking.salonSnapshot?.ownerDeleted;
+          const customerDeleted = customer?.isDeleted || booking.customerSnapshot?.isDeleted;
+          const salonOwnerName = booking.salonSnapshot?.ownerName || salonOwner?.name;
           return (
-            <article className="panel-box orders-history-card" key={booking._id || booking.id}>
+            <article className={`panel-box orders-history-card${salonDeleted || ownerDeleted || customerDeleted ? ' deleted-history-card' : ''}`} key={booking._id || booking.id}>
               <div className="orders-history-card-heading">
                 <div>
                   <span className={`status-pill status-${booking.status || 'unknown'}`}>{bookingStatusLabel(booking.status)}</span>
-                  <h2>{salonName}</h2>
+                  <h2>{salonName}{salonDeleted && <DeletedRecordMarker label="Salon profile deleted" />}</h2>
                   <p>{booking.services?.map((service) => `${service.name}${Number.isFinite(service.price) ? ` (${money(service.price)})` : ''}`).join(' · ') || 'Services not recorded'}</p>
                   {(booking.salonId?.city || booking.salonId?.address || booking.salonSnapshot?.city || booking.salonSnapshot?.address) && <p>{[booking.salonId?.address || booking.salonSnapshot?.address, booking.salonId?.city || booking.salonSnapshot?.city].filter(Boolean).join(', ')}</p>}
                 </div>
@@ -1923,8 +1949,8 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
                 <div><span>Service started</span><strong>{formatServiceTimestamp(booking.startedAt) || '—'}</strong></div>
                 <div><span>Service ended</span><strong>{formatServiceTimestamp(booking.completedAt) || (booking.status === 'in_service' ? 'In progress' : '—')}</strong></div>
                 {booking.estimatedWaitMinutes > 0 && <div><span>Estimated wait</span><strong>{formatWaitDuration(booking.estimatedWaitMinutes)}</strong></div>}
-                {!['user', 'customer'].includes(user.role) && customer && <div><span>Customer</span><strong>{customer.name || 'Customer'}{user.role === 'admin' && customer.uid ? ` · ${customer.uid}` : ''}{customer.contactPhone ? ` · ${customer.contactPhone}` : ''}</strong></div>}
-                {user.role === 'admin' && salonOwner && <div><span>Salon owner</span><strong>{salonOwner.name || 'Owner'}{salonOwner.uid ? ` · ${salonOwner.uid}` : ''}</strong></div>}
+                {!['user', 'customer'].includes(user.role) && (customer || booking.customerSnapshot?.name) && <div><span>Customer</span><strong>{booking.customerSnapshot?.name || customer?.name || 'Customer'}{user.role === 'admin' && customer?.uid ? ` · ${customer.uid}` : ''}{customer?.contactPhone ? ` · ${customer.contactPhone}` : ''}{customerDeleted && <DeletedRecordMarker label="Customer account deleted" />}</strong></div>}
+                {salonOwnerName && <div><span>Salon owner</span><strong>{salonOwnerName}{user.role === 'admin' && salonOwner?.uid ? ` · ${salonOwner.uid}` : ''}{ownerDeleted && <DeletedRecordMarker label="Salon owner account deleted" />}</strong></div>}
                 {booking.upiReference && <div><span>UPI reference</span><strong>{booking.upiReference}</strong></div>}
                 {booking.rejectionReason && <div><span>Rejection reason</span><strong>{booking.rejectionReason}</strong></div>}
                 {booking.rejectionFeedback && <div><span>Your feedback</span><strong>{booking.rejectionFeedback}</strong></div>}
@@ -2384,6 +2410,10 @@ const mergeAdminManagementRecords = (preferredRecords, additionalRecords) => {
   return [...merged.values()];
 };
 
+function DeletedRecordMarker({ label }) {
+  return <span className="deleted-record-marker" role="status" title={`${label} was permanently deleted.`}>NULL · {label}</span>;
+}
+
 function AdminManagement({ userId, customers = [], salons = [], bookingFocus, onBookingFocusConsumed, onChanged, onConfirm }) {
   const [section, setSection] = useState('bookings');
   const [search, setSearch] = useState('');
@@ -2458,14 +2488,18 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
       let endpoint = '/api/admin/management/';
       if (section === 'customers') {
         endpoint += 'customers';
-        if (activeFilter) params.set('active', activeFilter);
+        if (activeFilter === 'deleted') params.set('deleted', 'true');
+        else if (activeFilter) params.set('active', activeFilter);
       } else if (section === 'salons') {
         endpoint += 'salons';
-        if (activeFilter === 'true' || activeFilter === 'false') params.set('active', activeFilter);
-        if (activeFilter === 'pending') params.set('approved', 'false');
-        if (activeFilter === 'approved') params.set('approved', 'true');
-        if (activeFilter === 'open') params.set('open', 'true');
-        if (activeFilter === 'closed') params.set('open', 'false');
+        if (activeFilter === 'deleted') params.set('deleted', 'true');
+        else {
+          if (activeFilter === 'true' || activeFilter === 'false') params.set('active', activeFilter);
+          if (activeFilter === 'pending') params.set('approved', 'false');
+          if (activeFilter === 'approved') params.set('approved', 'true');
+          if (activeFilter === 'open') params.set('open', 'true');
+          if (activeFilter === 'closed') params.set('open', 'false');
+        }
       } else {
         endpoint += 'bookings';
         if (bookingFocusId) params.set('bookingId', bookingFocusId);
@@ -2740,30 +2774,79 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
     }
   };
 
-  const deleteRecord = async (record) => {
-    const label = record.name;
-    if (section === 'salons') {
-      if (!await onConfirm({
-        title: 'Delete salon profile?',
-        message: `Delete the entire salon profile "${label}" permanently? Its bookings, orders, and history will be kept.`,
-        confirmLabel: 'Continue',
-        danger: true,
-      })) return;
-      if (!await onConfirm({
-        title: 'Confirm permanent deletion',
-        message: `Permanently remove "${label}" from the database? This cannot be undone. Existing booking and order records will remain.`,
-        confirmLabel: 'Delete permanently',
-        danger: true,
-      })) return;
-    } else if (!await onConfirm({
-      title: 'Delete this account?',
-      message: `Permanently delete "${label}"? This cannot be undone. Accounts with booking or ownership history cannot be deleted.`,
-      confirmLabel: 'Delete permanently',
+  const confirmDeepDelete = async (title, message) => {
+    const choice = await onConfirm({
+      title,
+      message,
+      confirmLabel: 'Delete',
+      cancelLabel: 'Cancel',
       danger: true,
-    })) return;
-    const endpoint = section === 'customers' ? 'customers' : 'salons';
+      returnSelection: true,
+      checkboxes: [{
+        key: 'deleteEverything',
+        label: 'Also remove related notifications and rating data (booking and chat history is retained).',
+      }],
+    });
+    if (!choice?.confirmed) return null;
+    if (choice.deleteEverything && !await onConfirm({
+      title: 'Confirm Delete Everything',
+      message: 'Delete all related non-transaction data? Booking transactions and chat messages remain available as history.',
+      confirmLabel: 'Delete Everything',
+      cancelLabel: 'Cancel',
+      danger: true,
+    })) return null;
+    return Boolean(choice.deleteEverything);
+  };
+
+  const deleteRecord = async (record, action = 'record') => {
+    const label = record.name || record.salonId?.name || record.salonSnapshot?.name || 'this record';
+    let path;
+    let body;
+    if (section === 'bookings') {
+      const choice = await onConfirm({
+        title: 'Delete booking history?',
+        message: 'Choose whose history should no longer show this booking. Deleting for both permanently removes the booking and all related in-app notification history.',
+        confirmLabel: 'Delete selected history',
+        cancelLabel: 'Keep booking',
+        danger: true,
+        returnSelection: true,
+        requireOneOption: true,
+        checkboxes: [
+          { key: 'customer', label: 'Delete for customer' },
+          { key: 'salonOwner', label: 'Delete for salon owner' },
+        ],
+      });
+      if (!choice?.confirmed) return;
+      if (choice.customer && choice.salonOwner && !await onConfirm({
+        title: 'Confirm Delete Everything',
+        message: 'This will permanently erase the booking and every in-app history trace for both parties. No copy will be retained.',
+        confirmLabel: 'Delete Everything',
+        cancelLabel: 'Keep booking',
+        danger: true,
+      })) return;
+      path = `/api/admin/management/bookings/${record._id || record.id}`;
+      body = { customer: Boolean(choice.customer), salonOwner: Boolean(choice.salonOwner) };
+    } else {
+      const isCustomer = section === 'customers';
+      const isOwnerDelete = section === 'salons' && action === 'owner';
+      const deleteEverything = await confirmDeepDelete(
+        isCustomer ? 'Delete customer account?' : isOwnerDelete ? 'Delete salon owner account?' : 'Delete salon profile?',
+        isCustomer
+          ? `Permanently delete "${label}" and scrub its contact and sign-in details? Booking and chat history will remain with a deleted-account marker.`
+          : isOwnerDelete
+            ? `Permanently delete the owner account and all salons owned by "${label}"? Booking and chat history will remain for affected parties.`
+            : `Permanently delete salon "${label}"? Booking history will remain available to affected parties with a deleted-salon marker.`
+      );
+      if (deleteEverything === null) return;
+      path = isCustomer
+        ? `/api/admin/management/customers/${record.id || record._id}`
+        : isOwnerDelete
+          ? `/api/admin/management/owners/${record.ownerId?._id || record.ownerId?.id}`
+          : `/api/admin/management/salons/${record.id || record._id}`;
+      body = { deleteEverything };
+    }
     try {
-      const result = await api(`/api/admin/management/${endpoint}/${record.id || record._id}`, { method: 'DELETE' });
+      const result = await api(path, { method: 'DELETE', body: JSON.stringify(body) });
       announce(result);
     } catch (requestError) {
       setError(requestError.message);
@@ -2866,9 +2949,9 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
       <div className={`admin-management-filters ${section === 'bookings' ? 'admin-booking-filters' : ''}`}>
         <label className="admin-record-search">Search {section === 'customers' ? 'UID, name, email, phone, or location' : section === 'salons' ? 'salon, owner UID/name/email, city, address, or service' : 'customer or salon UID, name, or service'}<input value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} placeholder="Type to search..." /></label>
         {section === 'customers' && <>
-          <label>Access<select value={activeFilter} onChange={(event) => { setActiveFilter(event.target.value); setPage(1); }}><option value="">All</option><option value="true">Active</option><option value="false">Blocked</option></select></label>
+          <label>Account status<select value={activeFilter} onChange={(event) => { setActiveFilter(event.target.value); setPage(1); }}><option value="">All active accounts</option><option value="true">Active</option><option value="false">Blocked</option><option value="deleted">Deleted accounts</option></select></label>
         </>}
-        {section === 'salons' && <label>Salon status<select value={activeFilter} onChange={(event) => { setActiveFilter(event.target.value); setPage(1); }}><option value="">All statuses</option><option value="true">Active</option><option value="false">Blocked</option><option value="pending">Pending approval</option><option value="approved">Approved</option><option value="open">Open</option><option value="closed">Closed</option></select></label>}
+        {section === 'salons' && <label>Salon status<select value={activeFilter} onChange={(event) => { setActiveFilter(event.target.value); setPage(1); }}><option value="">All active salons</option><option value="true">Active</option><option value="false">Blocked</option><option value="pending">Pending approval</option><option value="approved">Approved</option><option value="open">Open</option><option value="closed">Closed</option><option value="deleted">Deleted salons / owners</option></select></label>}
         {section === 'bookings' && <>
           <label>Booking status<select value={bookingStatus} onChange={(event) => { setBookingStatus(event.target.value); setPage(1); }}><option value="">All statuses</option><option value="pending_payment">Pending payment</option><option value="waiting">Waiting</option><option value="in_service">In service</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option><option value="rejected">Rejected</option></select></label>
           <SearchableAdminSelect
@@ -2951,8 +3034,8 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
               ref={section === 'bookings' && String(recordId) === bookingFocusId ? focusedBookingRef : undefined}
             >
               {section === 'customers' && <>
-                <div className="admin-record-summary"><div><strong>{record.name}</strong><span>UID: {record.uid || 'Pending assignment'}</span><span>{record.email || 'No email'}{record.phone ? ` · ${record.phone}` : ''}{record.contactPhone ? ` · Contact ${record.contactPhone}` : ''}</span><span>Account created: {record.createdAt ? new Date(record.createdAt).toLocaleString() : 'Unknown'}</span><span>Last updated: {record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'Unknown'}</span></div><div className="admin-record-badges"><span className="status-pill">Customer</span><span className={`status-pill ${record.isActive ? 'status-waiting' : 'status-cancelled'}`}>{record.isActive ? 'Active' : 'Blocked'}</span></div></div>
-                {isEditing ? (
+                <div className="admin-record-summary"><div><strong>{record.name}</strong><span>UID: {record.uid || 'Pending assignment'}</span><span>{record.email || 'No email'}{record.phone ? ` · ${record.phone}` : ''}{record.contactPhone ? ` · Contact ${record.contactPhone}` : ''}</span><span>Account created: {(record.accountCreatedAt || record.createdAt) ? new Date(record.accountCreatedAt || record.createdAt).toLocaleString() : 'Unknown'}</span><span>Last updated: {record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'Unknown'}</span></div><div className="admin-record-badges"><span className="status-pill">Customer</span>{record.isDeleted ? <DeletedRecordMarker label="Customer account deleted" /> : <span className={`status-pill ${record.isActive ? 'status-waiting' : 'status-cancelled'}`}>{record.isActive ? 'Active' : 'Blocked'}</span>}</div></div>
+                {!record.isDeleted && isEditing && (
                   <form className="admin-record-editor" onSubmit={submitEdit}>
                     <div className="admin-editor-grid">
                       <label>Name<input value={draft.name} onChange={(event) => updateDraft('name', event.target.value)} required /></label>
@@ -2969,29 +3052,32 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                     </div>
                     <div className="admin-editor-actions"><button className="button button-primary button-small" disabled={saving}>Save customer</button><button type="button" className="text-button" onClick={() => { setEditingId(''); setDraft(null); }}>Cancel</button></div>
                   </form>
-                ) : <div className="admin-record-actions"><button className="button button-soft button-small" onClick={() => startEdit(record)}>Edit</button><button className="button button-soft button-small" onClick={async () => { try { const result = await api(`/api/admin/management/customers/${recordId}`, { method: 'PATCH', body: JSON.stringify({ isActive: !record.isActive }) }); announce(result); } catch (requestError) { setError(requestError.message); } }}>{record.isActive ? 'Block account' : 'Unblock account'}</button><button className="text-button danger-text" onClick={() => deleteRecord(record)}>Delete</button></div>}
+                )}
+                {!record.isDeleted && !isEditing && <div className="admin-record-actions"><button className="button button-soft button-small" onClick={() => startEdit(record)}>Edit</button><button className="button button-soft button-small" onClick={async () => { try { const result = await api(`/api/admin/management/customers/${recordId}`, { method: 'PATCH', body: JSON.stringify({ isActive: !record.isActive }) }); announce(result); } catch (requestError) { setError(requestError.message); } }}>{record.isActive ? 'Block account' : 'Unblock account'}</button><button className="button button-delete-action button-small" onClick={() => deleteRecord(record)}>Delete</button></div>}
               </>}
 
               {section === 'salons' && <>
                 <div className="admin-record-summary admin-salon-summary">
                   <div className="admin-salon-summary-main">
                     <div className="admin-salon-heading">
-                      <div><strong>{record.name}</strong><span>{record.address}, {record.city}</span></div>
+                      <div><strong>{record.name}</strong>{record.isDeleted ? <DeletedRecordMarker label="Salon profile deleted" /> : <span>{[record.address, record.city].filter(Boolean).join(', ')}</span>}</div>
                       <div className="admin-record-badges admin-salon-badges">
-                        <span className="status-pill">{record.isApproved ? 'Approved' : 'Pending'}</span>
-                        <span className={`status-pill ${record.isActive ? 'status-waiting' : 'status-cancelled'}`}>{record.isActive ? 'Active' : 'Blocked'}</span>
-                        <span className="status-pill">{record.isOpen ? 'Open' : 'Closed'}</span>
+                        {record.isDeleted ? <DeletedRecordMarker label="Salon account deleted" /> : <>
+                          <span className="status-pill">{record.isApproved ? 'Approved' : 'Pending'}</span>
+                          <span className={`status-pill ${record.isActive ? 'status-waiting' : 'status-cancelled'}`}>{record.isActive ? 'Active' : 'Blocked'}</span>
+                          <span className="status-pill">{record.isOpen ? 'Open' : 'Closed'}</span>
+                        </>}
                       </div>
                     </div>
                     <div className="admin-salon-details">
-                      <div className="admin-salon-detail"><strong>Owner account</strong><span>{record.ownerId?.name || 'No linked owner'}{record.ownerId?.email ? ` · ${record.ownerId.email}` : ''}{record.ownerId?.uid ? ` · UID: ${record.ownerId.uid}` : ''}</span></div>
+                      <div className="admin-salon-detail"><strong>Owner account</strong><span>{record.ownerId?.name || 'No linked owner'}{record.ownerId?.email ? ` · ${record.ownerId.email}` : ''}{record.ownerId?.uid ? ` · UID: ${record.ownerId.uid}` : ''}{record.ownerId?.isDeleted && <DeletedRecordMarker label="Owner account deleted" />}</span></div>
                       <div className="admin-salon-detail"><strong>Owner account history</strong><span>Created: {record.ownerId?.createdAt ? new Date(record.ownerId.createdAt).toLocaleString() : 'Unknown'} · Updated: {record.ownerId?.updatedAt ? new Date(record.ownerId.updatedAt).toLocaleString() : 'Unknown'}</span></div>
                       <div className="admin-salon-detail"><strong>Salon account history</strong><span>Created: {record.createdAt ? new Date(record.createdAt).toLocaleString() : 'Unknown'} · Updated: {record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'Unknown'}</span></div>
                       <div className="admin-salon-detail admin-salon-services"><strong>Services &amp; prices</strong><span>{(Array.isArray(record.services) ? record.services : []).map((service) => `${service.name} ${money(service.price)}`).join(' · ')}</span></div>
                     </div>
                   </div>
                 </div>
-                {isEditing ? (
+                {!record.isDeleted && isEditing && (
                   <form className="admin-record-editor" onSubmit={submitEdit}>
                     <div className="admin-editor-grid">
                       <label>Name<input value={draft.name} onChange={(event) => updateDraft('name', event.target.value)} required /></label>
@@ -3011,17 +3097,18 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                     </div>
                     <div className="admin-editor-actions"><button className="button button-primary button-small" disabled={saving}>Save salon</button><button type="button" className="text-button" onClick={() => { setEditingId(''); setDraft(null); }}>Cancel</button></div>
                   </form>
-                ) : <div className="admin-record-actions admin-salon-actions"><button className="button button-soft button-small" onClick={() => startEdit(record)}>Edit</button><button className="button button-soft button-small" onClick={async () => { try { const result = await api(`/api/admin/management/salons/${recordId}`, { method: 'PATCH', body: JSON.stringify({ isActive: !record.isActive }) }); announce(result); } catch (requestError) { setError(requestError.message); } }}>{record.isActive ? 'Block salon' : 'Unblock salon'}</button><button className="text-button danger-text" onClick={() => deleteRecord(record)}>Delete</button></div>}
+                )}
+                {!record.isDeleted && !isEditing && <div className="admin-record-actions admin-salon-actions">{record.ownerId && <button className="button button-soft button-small" onClick={() => startEdit(record)}>Edit</button>}{record.ownerId && <button className="button button-soft button-small" onClick={async () => { try { const result = await api(`/api/admin/management/salons/${recordId}`, { method: 'PATCH', body: JSON.stringify({ isActive: !record.isActive }) }); announce(result); } catch (requestError) { setError(requestError.message); } }}>{record.isActive ? 'Block salon' : 'Unblock salon'}</button>}{record.ownerId?.salonCount > 1 && <button className="button button-delete-action button-small" onClick={() => deleteRecord(record, 'salon')}>Delete salon</button>}{record.ownerId && <button className="button button-delete-action button-small" onClick={() => deleteRecord(record, 'owner')}>Delete owner account</button>}</div>}
               </>}
 
               {section === 'bookings' && <>
                 <div className="admin-record-summary">
                   <div className="admin-booking-summary-main">
-                    <strong>{record.userId?.name || 'Customer'} · {record.salonId?.name || record.salonSnapshot?.name || 'Salon'}</strong>
+                    <strong>{record.userId?.name || record.customerSnapshot?.name || 'Customer'}{record.userId?.isDeleted && <DeletedRecordMarker label="Customer account deleted" />} · {record.salonId?.name || record.salonSnapshot?.name || 'Salon'}{(record.salonId?.isDeleted || record.salonSnapshot?.isDeleted) && <DeletedRecordMarker label="Salon profile deleted" />}</strong>
                     <dl className="admin-booking-details">
-                      <div><dt>Email</dt><dd>{record.userId?.email || 'No email'}</dd></div>
+                      <div><dt>Email</dt><dd>                      {record.userId?.email || 'No email'}{record.userId?.isDeleted && <DeletedRecordMarker label="Customer account deleted" />}</dd></div>
                       {record.userId?.uid && <div><dt>Customer UID</dt><dd>{record.userId.uid}</dd></div>}
-                      {record.salonId?.ownerId?.uid && <div><dt>Owner UID</dt><dd>{record.salonId.ownerId.uid}</dd></div>}
+                      {(record.salonId?.ownerId?.uid || record.salonSnapshot?.ownerName) && <div><dt>Salon owner</dt><dd>{record.salonId?.ownerId?.name || record.salonSnapshot?.ownerName}{record.salonId?.ownerId?.uid ? ` · UID: ${record.salonId.ownerId.uid}` : ''}{(record.salonId?.ownerId?.isDeleted || record.salonSnapshot?.ownerDeleted) && <DeletedRecordMarker label="Salon owner account deleted" />}</dd></div>}
                       <div><dt>Services</dt><dd>{(Array.isArray(record.services) ? record.services : []).map((service) => service.name).join(', ') || 'Not recorded'}</dd></div>
                       {record.appointmentDate && <div><dt>Appointment</dt><dd>{formatAppointmentDate(record.appointmentDate)}</dd></div>}
                       {record.paymentMethod === 'upi_manual' && <>
@@ -3036,9 +3123,9 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                       <div><dt>Booking type</dt><dd>{record.priority === 'express' ? 'Express' : 'Standard'}</dd></div>
                     </dl>
                   </div>
-                  <div className="admin-record-badges"><span className={`status-pill status-${record.status || 'unknown'}`}>{bookingStatusLabel(record.status)}</span><span className="status-pill">{paymentStatusLabel(record.paymentStatus, record.status)}</span></div>
+                  <div className="admin-record-badges"><span className={`status-pill status-${record.status || 'unknown'}`}>{bookingStatusLabel(record.status)}</span><span className="status-pill">{paymentStatusLabel(record.paymentStatus, record.status)}</span>{record.deletedForCustomers && <DeletedRecordMarker label="Removed from customer history" />}{record.deletedForSalonOwners && <DeletedRecordMarker label="Removed from salon owner history" />}</div>
                 </div>
-                <div className="admin-record-actions"><span className="admin-booking-amount">{record.status === 'cancelled' ? `${money(record.paymentAmount)} advance payment cancelled · services ${money(record.total)}` : record.paymentStatus === 'paid' ? `${money(record.paymentAmount)} advance payment received · services ${money(record.total)}` : `${money(record.paymentAmount)} advance payment pending · services ${money(record.total)}`}</span>{record.paymentMethod === 'upi_manual' && record.status === 'pending_payment' && record.paymentStatus === 'pending' && <><button className="button button-primary button-small" onClick={() => confirmUpiPayment(record)}>Confirm payment &amp; slot</button>{record.upiReference ? <button className="button button-soft button-small" onClick={() => rejectUpiPayment(record)}>Reject reference</button> : <button className="button button-soft button-small danger-text" onClick={() => cancelUnreferencedUpiBooking(record)}>Cancel booking</button>}</>}{record.status === 'waiting' && <button className="button button-primary button-small" onClick={() => updateBookingStatus(record, 'in_service')}>Start service</button>}{record.status === 'in_service' && <button className="button button-soft button-small" onClick={() => updateBookingStatus(record, 'completed')}>Complete service</button>}</div>
+                <div className="admin-record-actions"><span className="admin-booking-amount">{record.status === 'cancelled' ? `${money(record.paymentAmount)} advance payment cancelled · services ${money(record.total)}` : record.paymentStatus === 'paid' ? `${money(record.paymentAmount)} advance payment received · services ${money(record.total)}` : `${money(record.paymentAmount)} advance payment pending · services ${money(record.total)}`}</span>{record.paymentMethod === 'upi_manual' && record.status === 'pending_payment' && record.paymentStatus === 'pending' && <><button className="button button-primary button-small" onClick={() => confirmUpiPayment(record)}>Confirm payment &amp; slot</button>{record.upiReference ? <button className="button button-soft button-small" onClick={() => rejectUpiPayment(record)}>Reject reference</button> : <button className="button button-soft button-small danger-text" onClick={() => cancelUnreferencedUpiBooking(record)}>Cancel booking</button>}</>}{record.status === 'waiting' && <button className="button button-primary button-small" onClick={() => updateBookingStatus(record, 'in_service')}>Start service</button>}{record.status === 'in_service' && <button className="button button-soft button-small" onClick={() => updateBookingStatus(record, 'completed')}>Complete service</button>}<button className="button button-delete-action button-small" type="button" onClick={() => deleteRecord(record)}>Delete booking</button></div>
               </>}
             </article>
           );
@@ -3047,7 +3134,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
       <div className="admin-pagination">
         {page < pages && <button className="button button-soft button-small" disabled={loading} onClick={() => setPage((current) => current + 1)}>{loading ? <><span className="inline-loading-spinner button-loading-spinner" aria-hidden="true" />Loading…</> : 'Load 10 more'}</button>}
       </div>
-      <p className="fine-print admin-safety-note">Passwords and payment data are never editable. Permanent deletion asks for confirmation and is blocked when historical bookings or ownership links must be retained. Blocked accounts and salons are excluded from normal access and discovery.</p>
+      <p className="fine-print admin-safety-note">Deleted accounts are scrubbed and cannot sign in. Transaction and chat history is retained when an account or salon is deleted. Admins may separately remove a booking from one party’s history or permanently erase it for both.</p>
     </section>
   );
 }
@@ -3465,6 +3552,7 @@ function MessagesPage({
   };
 
   const chooseReplyTarget = (message) => {
+    if (isDeletedChat) return;
     setMessageMenuId('');
     if (message.pending || message.syncError) {
       setError(message.pending
@@ -3561,6 +3649,7 @@ function MessagesPage({
   };
 
   const toggleMessageMenu = (event, message) => {
+    if (isDeletedChat) return;
     event.stopPropagation();
     if (messageMenuId === message.id) {
       setMessageMenuId('');
@@ -3578,12 +3667,14 @@ function MessagesPage({
   };
 
   const beginMessageSwipe = (event, message) => {
+    if (isDeletedChat) return;
     if (event.pointerType === 'mouse' || event.target.closest?.('button, a')) return;
     swipeStartRef.current = { id: message.id, x: event.clientX, y: event.clientY };
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
 
   const finishMessageSwipe = (event, message) => {
+    if (isDeletedChat) return;
     const start = swipeStartRef.current;
     swipeStartRef.current = null;
     if (!start || start.id !== message.id) return;
@@ -4044,6 +4135,7 @@ function MessagesPage({
   };
 
   const selectedChatParticipant = activeConversation?.participant || selectedRecipient;
+  const isDeletedChat = user.role !== 'admin' && Boolean(selectedChatParticipant?.isDeleted);
   const mobileNumber = selectedChatParticipant?.contactPhone || selectedChatParticipant?.phone || '';
   const salonContacts = selectedChatParticipant?.salonContacts || [];
   const salonProfiles = selectedChatParticipant?.role === 'owner'
@@ -4057,7 +4149,7 @@ function MessagesPage({
     (user.role === 'user' && selectedChatParticipant?.role === 'owner');
   const canOfferCall = (
     user.role === 'admin' ||
-    (user.role === 'user' && selectedChatParticipant?.role === 'owner')
+    (user.role === 'user' && selectedChatParticipant?.role === 'owner' && !selectedChatParticipant?.isDeleted)
   );
   const isBlockedInSelectedSalon = ownerBlockedSalonIds.includes(ownerBlockSalonId);
   const isOwnerCustomerConversation = user.role === 'owner' && selectedChatParticipant?.role === 'user';
@@ -4184,7 +4276,8 @@ function MessagesPage({
               <div className="messages-chat-person">
                 <div className="messages-chat-title">
                   <strong>{selectedChatParticipant?.name || 'SalonFlow user'}</strong>
-                  <div
+                  {selectedChatParticipant?.isDeleted && <DeletedRecordMarker label="Account deleted" />}
+                  {!isDeletedChat && <div
                     className="messages-profile-details-wrap"
                   onBlur={(event) => {
                     if (!event.currentTarget.contains(event.relatedTarget)) setParticipantDetailsOpen(false);
@@ -4236,7 +4329,7 @@ function MessagesPage({
                         </div>}
                       </div>}
                     </div>}
-                  </div>
+                  </div>}
                 </div>
               </div>
               <div className="messages-chat-actions">
@@ -4257,6 +4350,7 @@ function MessagesPage({
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
               </button>
             </header>
+            {isDeletedChat && <p className="deleted-chat-notice" role="status">This account was permanently deleted. Chat history remains available, but messaging, calling, replies, and message actions are disabled.</p>}
             <div className="messages-chat-history-wrap">
               <div
                 className="messages-chat-history"
@@ -4290,8 +4384,8 @@ function MessagesPage({
                     else messageElementsRef.current.delete(message.id);
                   }}
                   className={`chat-message ${message.senderId === user.id ? 'sent' : 'received'} ${message.senderId === user.id && message.readAt ? 'is-read' : ''} ${messageMenuId === message.id ? 'is-menu-open' : ''}`}
-                  onPointerDown={(event) => beginMessageSwipe(event, message)}
-                  onPointerUp={(event) => finishMessageSwipe(event, message)}
+                  onPointerDown={(event) => { if (!isDeletedChat) beginMessageSwipe(event, message); }}
+                  onPointerUp={(event) => { if (!isDeletedChat) finishMessageSwipe(event, message); }}
                   onPointerCancel={() => { swipeStartRef.current = null; }}
                 >
                   {message.replyTo && <button
@@ -4305,7 +4399,7 @@ function MessagesPage({
                   </button>}
                   <div className="chat-message-bubble">
                     <p>{message.text}</p>
-                    {!message.referenceSnapshot && <div className="chat-message-menu-wrap">
+                    {!message.referenceSnapshot && !isDeletedChat && <div className="chat-message-menu-wrap">
                       <button
                         className="chat-message-menu-toggle"
                         type="button"
@@ -4322,7 +4416,7 @@ function MessagesPage({
                         {message.senderId === user.id && <button
                             type="button"
                             role="menuitem"
-                            className="is-danger"
+                            className="button-delete-action"
                             disabled={Boolean(deletingMessageId)}
                             onClick={() => deleteMessage(message)}
                           >{deletingMessageId === message.id ? 'Deleting…' : 'Delete'}</button>}
@@ -4353,13 +4447,13 @@ function MessagesPage({
               </button>}
             </div>
             <form className="messages-chat-compose" onSubmit={send}>
-              {replyingTo && <div className="messages-reply-preview">
+              {replyingTo && !isDeletedChat && <div className="messages-reply-preview">
                 <span><strong>Replying to {replyingTo.senderId === user.id ? 'your message' : selectedChatParticipant?.name || 'message'}</strong><small>{replyingTo.text}</small></span>
                 <button type="button" onClick={() => setReplyingTo(null)} aria-label="Cancel reply" title="Cancel reply">×</button>
               </div>}
               {error && <p className="form-error" role="alert">{error}</p>}
-              <textarea value={draft} onChange={(event) => setDraft(event.target.value)} maxLength={2000} rows={2} placeholder="Write a message…" aria-label="Message" required />
-              <button className="messages-send-button" type="submit" aria-label="Send message" title="Send message" disabled={sending || !draft.trim()} aria-busy={sending}>
+              <textarea value={draft} onChange={(event) => setDraft(event.target.value)} maxLength={2000} rows={2} placeholder={isDeletedChat ? 'Messaging is disabled for this account' : 'Write a message…'} aria-label="Message" required disabled={isDeletedChat} />
+              <button className="messages-send-button" type="submit" aria-label="Send message" title="Send message" disabled={isDeletedChat || sending || !draft.trim()} aria-busy={sending}>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6" /></svg>
               </button>
             </form>
@@ -5937,15 +6031,19 @@ function App() {
       confirmLabel: options.confirmLabel || 'Continue',
       cancelLabel: options.cancelLabel || 'Cancel',
       danger: Boolean(options.danger),
+      checkboxes: options.checkboxes || [],
+      requireOneOption: Boolean(options.requireOneOption),
+      returnSelection: Boolean(options.returnSelection),
     });
   }), []);
 
-  const resolveConfirmation = useCallback((confirmed) => {
+  const resolveConfirmation = useCallback((confirmed, selection = {}) => {
     const resolve = confirmationResolverRef.current;
+    const returnSelection = confirmation?.returnSelection;
     confirmationResolverRef.current = null;
     setConfirmation(null);
-    resolve?.(confirmed);
-  }, []);
+    resolve?.(returnSelection ? { confirmed, ...selection } : confirmed);
+  }, [confirmation]);
 
   useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
 
