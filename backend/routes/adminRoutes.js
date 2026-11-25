@@ -14,6 +14,8 @@ const {
   createManagedSalon,
   updateManagedSalon,
   deleteManagedSalon,
+  deleteManagedOwner,
+  deleteManagedBooking,
   getManagedBookings,
   updateManagedBookingStatus,
   confirmManagedBookingPayment,
@@ -49,7 +51,9 @@ router.get('/management/salon-options', getSalonOptions);
 router.post('/management/salons', createManagedSalon);
 router.patch('/management/salons/:id', updateManagedSalon);
 router.delete('/management/salons/:id', deleteManagedSalon);
+router.delete('/management/owners/:id', deleteManagedOwner);
 router.get('/management/bookings', getManagedBookings);
+router.delete('/management/bookings/:id', deleteManagedBooking);
 router.patch('/management/bookings/:id/status', updateManagedBookingStatus);
 router.patch('/management/bookings/:id/payment-confirmation', confirmManagedBookingPayment);
 router.patch('/management/bookings/:id/payment-rejection', rejectManagedBookingPayment);
