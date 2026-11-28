@@ -498,13 +498,18 @@ const updateOfflineMessage = async (userId, queuedMessage, sentMessage, syncErro
     if (syncError && !replaced && queuedMessage.message) {
       messages.push({ ...queuedMessage.message, pending: false, syncError });
     }
+    const incomingMessage = syncError ? queuedMessage.message : sentMessage;
+    const incomingTime = new Date(incomingMessage?.createdAt || 0).getTime();
+    const currentLastMessageTime = new Date(conversation.lastMessageAt || 0).getTime();
+    const incomingIsLatest = Number.isFinite(incomingTime) &&
+      (!Number.isFinite(currentLastMessageTime) || incomingTime >= currentLastMessageTime);
     await putOfflineRecord(conversationKey, userId, {
       ...conversation,
       id: conversationId,
-      messages: messages.slice(-10),
-      lastMessage: syncError ? queuedMessage.text : sentMessage?.text || conversation.lastMessage,
-      lastMessageAt: syncError ? queuedMessage.message?.createdAt || conversation.lastMessageAt : sentMessage?.createdAt || conversation.lastMessageAt,
-      lastMessageSenderId: syncError ? queuedMessage.message?.senderId || conversation.lastMessageSenderId : sentMessage?.senderId || conversation.lastMessageSenderId,
+      messages: sortMessagesBySentTime(messages).slice(-10),
+      lastMessage: incomingIsLatest ? incomingMessage?.text || '' : conversation.lastMessage,
+      lastMessageAt: incomingIsLatest ? incomingMessage?.createdAt || null : conversation.lastMessageAt,
+      lastMessageSenderId: incomingIsLatest ? incomingMessage?.senderId || '' : conversation.lastMessageSenderId,
       cachedAt: Date.now(),
     });
   }
@@ -3400,6 +3405,49 @@ const mergeConversations = (current, incoming) => {
   );
 };
 
+const sortMessagesBySentTime = (messages) => [...messages].sort((first, second) =>
+  new Date(first.createdAt || 0).getTime() - new Date(second.createdAt || 0).getTime() ||
+  String(first.id || first.clientMessageId || '').localeCompare(String(second.id || second.clientMessageId || ''))
+);
+const MESSAGE_PIN_DURATIONS = {
+  '1h': 60 * 60 * 1000,
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  always: null,
+};
+const MESSAGE_PIN_DURATION_CHOICES = [
+  { value: '1h', label: '1 hour' },
+  { value: '24h', label: '24 hours' },
+  { value: '7d', label: '7 days' },
+  { value: 'always', label: 'Always' },
+];
+const isMessagePinned = (message, now = Date.now()) => {
+  if (!message?.pinnedAt) return false;
+  const pinnedAt = new Date(message.pinnedAt).getTime();
+  if (!Number.isFinite(pinnedAt)) return false;
+  if (message.pinnedDuration === 'always') return true;
+  const duration = Object.prototype.hasOwnProperty.call(MESSAGE_PIN_DURATIONS, message.pinnedDuration)
+    ? MESSAGE_PIN_DURATIONS[message.pinnedDuration]
+    : MESSAGE_PIN_DURATIONS['24h'];
+  const expiresAt = message.pinnedExpiresAt
+    ? new Date(message.pinnedExpiresAt).getTime()
+    : pinnedAt + duration;
+  return Number.isFinite(expiresAt) && expiresAt > now;
+};
+
+function ChatMessageMenuIcon({ name }) {
+  const paths = {
+    info: <><circle cx="10" cy="10" r="7" /><path d="M10 9v5" /><path d="M10 6h.01" /></>,
+    reply: <><path d="m8 5-5 5 5 5" /><path d="M3 10h8a6 6 0 0 1 6 6" /></>,
+    copy: <><path d="M7 6V3h10v12h-3" /><rect x="3" y="7" width="11" height="10" rx="1.5" /></>,
+    pin: <><path d="M7 3h6l-1 4 3 2v2H5V9l3-2-1-4Z" /><path d="M10 11v6" /></>,
+    select: <><rect x="3" y="3" width="14" height="14" rx="2" /><path d="m6 10 2.5 2.5L14 7" /></>,
+    edit: <><path d="m4 14-.8 3 3-.8L17 5.4 14.6 3 4 14Z" /><path d="m12.8 4.8 2.4 2.4" /></>,
+    delete: <><path d="M4 6h12M8 6V4h4v2M6 6l.8 11h6.4L14 6" /><path d="M8.5 9v5M11.5 9v5" /></>,
+  };
+  return <svg className="chat-message-menu-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false">{paths[name]}</svg>;
+}
+
 function MessagesPage({
   user,
   usingOfflineSession = false,
@@ -3421,8 +3469,18 @@ function MessagesPage({
   const [draft, setDraft] = useState('');
   const [replyingTo, setReplyingTo] = useState(null);
   const [messageMenuId, setMessageMenuId] = useState('');
-  const [messageMenuOpensUp, setMessageMenuOpensUp] = useState(false);
+  const [messageInfoId, setMessageInfoId] = useState('');
+  const [pinningMessageId, setPinningMessageId] = useState('');
+  const [pinDurationMessage, setPinDurationMessage] = useState(null);
+  const [pinDurationChoice, setPinDurationChoice] = useState('24h');
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedMessageIds, setSelectedMessageIds] = useState([]);
+  const [messageActionNotice, setMessageActionNotice] = useState('');
   const [deletingMessageId, setDeletingMessageId] = useState('');
+  const [editingMessageId, setEditingMessageId] = useState('');
+  const [editDraft, setEditDraft] = useState('');
+  const [savingMessageId, setSavingMessageId] = useState('');
+  const [messageClock, setMessageClock] = useState(Date.now);
   const [search, setSearch] = useState('');
   const [recipients, setRecipients] = useState([]);
   const [selectedRecipient, setSelectedRecipient] = useState(null);
@@ -3454,10 +3512,29 @@ function MessagesPage({
   activeConversationRef.current = activeConversation;
 
   useEffect(() => {
+    const timer = window.setInterval(() => setMessageClock(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
     setMessageMenuId('');
-    setMessageMenuOpensUp(false);
+    setMessageInfoId('');
+    setMessageActionNotice('');
+    setSelectionMode(false);
+    setSelectedMessageIds([]);
     setParticipantDetailsOpen(false);
+    setEditingMessageId('');
+    setEditDraft('');
   }, [conversationId]);
+
+  useEffect(() => {
+    if (!messageInfoId) return undefined;
+    const closeOnEscape = (event) => {
+      if (event.key === 'Escape') setMessageInfoId('');
+    };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [messageInfoId]);
 
   const loadInbox = useCallback(async (quiet = false) => {
     const requestId = quiet ? inboxRequestRef.current : ++inboxRequestRef.current;
@@ -3564,6 +3641,127 @@ function MessagesPage({
     setError('');
   };
 
+  const showMessageInfo = (message) => {
+    setMessageMenuId('');
+    setMessageInfoId(message.id);
+    setError('');
+    setMessageActionNotice('');
+  };
+
+  const copyMessageTexts = async (messages) => {
+    const text = messages.map((message) => message.text).filter(Boolean).join('\n');
+    if (!text) {
+      setError('There is no message text to copy.');
+      return false;
+    }
+    if (!navigator.clipboard?.writeText) {
+      setError('Clipboard access is unavailable in this browser.');
+      return false;
+    }
+
+    setMessageMenuId('');
+    setError('');
+    try {
+      await navigator.clipboard.writeText(text);
+      setMessageActionNotice(messages.length === 1 ? 'Message copied to clipboard.' : 'Selected messages copied to clipboard.');
+      return true;
+    } catch (copyError) {
+      console.error('Could not copy chat messages to the clipboard.', copyError);
+      setError('Could not copy the message. Check clipboard permissions and try again.');
+      return false;
+    }
+  };
+
+  const startMessageSelection = (message) => {
+    setMessageMenuId('');
+    setMessageActionNotice('');
+    setSelectionMode(true);
+    setSelectedMessageIds([message.id]);
+  };
+
+  const toggleSelectedMessage = (messageId) => {
+    setMessageActionNotice('');
+    setSelectedMessageIds((current) => current.includes(messageId)
+      ? current.filter((id) => id !== messageId)
+      : [...current, messageId]);
+  };
+
+  const cancelMessageSelection = () => {
+    setSelectionMode(false);
+    setSelectedMessageIds([]);
+  };
+
+  const copySelectedMessages = async () => {
+    const selectedIds = new Set(selectedMessageIds);
+    const selectedMessages = (activeConversationRef.current?.messages || [])
+      .filter((message) => selectedIds.has(message.id) && !message.referenceSnapshot);
+    if (await copyMessageTexts(selectedMessages)) cancelMessageSelection();
+  };
+
+  const setMessagePin = async (message, pinned, duration) => {
+    setMessageMenuId('');
+    setError('');
+    setMessageActionNotice('');
+    const currentConversation = activeConversationRef.current;
+    const currentMessage = currentConversation?.messages?.find((item) => item.id === message.id) || message;
+    if (!isOnline || !currentConversation || currentConversation.id.startsWith('pending:') || currentMessage.pending || currentMessage.syncError) {
+      setError('Connect to the internet and wait for this message to sync before pinning it.');
+      return;
+    }
+
+    setPinningMessageId(message.id);
+    try {
+      const result = await api(`/api/messages/${currentConversation.id}/${message.id}/pin`, {
+        method: 'PATCH',
+        body: JSON.stringify(pinned ? { pinned: true, duration } : { pinned: false }),
+      });
+      const latestConversation = activeConversationRef.current;
+      if (!latestConversation || latestConversation.id !== currentConversation.id) return;
+      const messages = latestConversation.messages.map((item) => item.id === message.id
+        ? {
+          ...item,
+          pinnedAt: result.pinnedMessage.pinnedAt,
+          pinnedBy: result.pinnedMessage.pinnedBy,
+          pinnedExpiresAt: result.pinnedMessage.pinnedExpiresAt,
+          pinnedDuration: result.pinnedMessage.pinnedDuration,
+        }
+        : item);
+      const updatedConversation = { ...latestConversation, messages };
+      activeConversationRef.current = updatedConversation;
+      setActiveConversation(updatedConversation);
+      try {
+        await putOfflineRecord(`messages:conversation:${user.id}:${currentConversation.id}`, user.id, {
+          ...updatedConversation,
+          cachedAt: Date.now(),
+        });
+      } catch (storageError) {
+        console.error('The pin status was saved, but the cached chat could not be updated.', storageError);
+        setError('Message pin updated, but this device could not update its saved chat copy.');
+      }
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setPinningMessageId('');
+    }
+  };
+
+  const handleMessagePinAction = (message) => {
+    setMessageMenuId('');
+    const currentConversation = activeConversationRef.current;
+    const currentMessage = currentConversation?.messages?.find((item) => item.id === message.id) || message;
+    if (isMessagePinned(currentMessage, messageClock)) {
+      setMessagePin(currentMessage, false);
+      return;
+    }
+    if (!isOnline || !currentConversation || currentConversation.id.startsWith('pending:') || currentMessage.pending || currentMessage.syncError) {
+      setError('Connect to the internet and wait for this message to sync before pinning it.');
+      return;
+    }
+    setError('');
+    setPinDurationChoice('24h');
+    setPinDurationMessage(currentMessage);
+  };
+
   const deleteMessage = async (message) => {
     const confirmed = await onConfirm({
       title: 'Delete this message?',
@@ -3607,6 +3805,7 @@ function MessagesPage({
       activeConversationRef.current = updatedConversation;
       setActiveConversation(updatedConversation);
       if (replyingTo?.id === message.id) setReplyingTo(null);
+      setSelectedMessageIds((current) => current.filter((id) => id !== message.id));
 
       const deletedUnread = message.recipientId === user.id && !message.readAt ? 1 : 0;
       const updatedConversations = conversationsRef.current.map((conversation) => (
@@ -3648,6 +3847,103 @@ function MessagesPage({
     }
   };
 
+  const canEditMessage = (message, now = messageClock) => {
+    const createdAt = new Date(message.createdAt).getTime();
+    return message.senderId === user.id &&
+      !message.pending &&
+      !message.syncError &&
+      !message.referenceSnapshot &&
+      Number.isFinite(createdAt) &&
+      createdAt <= now &&
+      now - createdAt <= 5 * 60 * 1000;
+  };
+
+  const beginEditMessage = (message) => {
+    if (!canEditMessage(message, Date.now())) {
+      setMessageMenuId('');
+      setError('Messages can only be edited within five minutes of sending.');
+      return;
+    }
+    setMessageMenuId('');
+    setEditingMessageId(message.id);
+    setEditDraft(message.text);
+    setError('');
+  };
+
+  const saveEditedMessage = async (event, message) => {
+    event.preventDefault();
+    const text = editDraft.trim();
+    if (!text || savingMessageId) return;
+    if (!canEditMessage(message, Date.now())) {
+      setEditingMessageId('');
+      setError('Messages can only be edited within five minutes of sending.');
+      return;
+    }
+    if (!isOnline || activeConversationRef.current?.id.startsWith('pending:')) {
+      setError('Connect to the internet before editing a sent message.');
+      return;
+    }
+
+    setSavingMessageId(message.id);
+    setError('');
+    try {
+      const currentConversation = activeConversationRef.current;
+      if (!currentConversation) throw new Error('Open the conversation again before editing this message.');
+      const result = await api(`/api/messages/${currentConversation.id}/${message.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ message: text }),
+      });
+      const messages = currentConversation.messages.map((item) =>
+        item.id === message.id
+          ? { ...item, text: result.editedMessage.text, editedAt: result.editedMessage.editedAt }
+          : item
+      );
+      const latestConversationMessage = sortMessagesBySentTime(
+        currentConversation.messages.filter((item) => !item.referenceSnapshot)
+      ).at(-1);
+      const isLatestMessage = latestConversationMessage?.id === message.id;
+      const updatedConversation = {
+        ...currentConversation,
+        messages,
+        lastMessage: isLatestMessage
+          ? result.editedMessage.text
+          : currentConversation.lastMessage,
+      };
+      activeConversationRef.current = updatedConversation;
+      setActiveConversation(updatedConversation);
+      const updatedConversations = conversationsRef.current.map((conversation) =>
+        conversation.id === currentConversation.id && isLatestMessage
+          ? { ...conversation, lastMessage: result.editedMessage.text }
+          : conversation
+      );
+      conversationsRef.current = updatedConversations;
+      setConversations(updatedConversations);
+      try {
+        await Promise.all([
+          putOfflineRecord(`messages:conversation:${user.id}:${currentConversation.id}`, user.id, {
+            ...updatedConversation,
+            cachedAt: Date.now(),
+          }),
+          putOfflineRecord(`messages:inbox:${user.id}`, user.id, {
+            conversations: updatedConversations,
+            pages: Math.max(loadedConversationPageRef.current, 1),
+            pagesLoaded: loadedConversationPageRef.current,
+            cachedAt: Date.now(),
+          }),
+        ]);
+      } catch (storageError) {
+        console.error('The message was edited, but the saved chat copy could not be updated.', storageError);
+        setError('Message edited, but this device could not update its saved chat copy.');
+      }
+      setEditingMessageId('');
+      setEditDraft('');
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setSavingMessageId('');
+    }
+  };
+
   const toggleMessageMenu = (event, message) => {
     if (isDeletedChat) return;
     event.stopPropagation();
@@ -3655,14 +3951,6 @@ function MessagesPage({
       setMessageMenuId('');
       return;
     }
-
-    const historyBounds = chatHistoryRef.current?.getBoundingClientRect();
-    const bubbleBounds = event.currentTarget.closest('.chat-message-bubble')?.getBoundingClientRect();
-    const menuAnchor = bubbleBounds || event.currentTarget.getBoundingClientRect();
-    const availableBelow = historyBounds ? historyBounds.bottom - menuAnchor.bottom : 0;
-    const availableAbove = historyBounds ? menuAnchor.top - historyBounds.top : 0;
-    const menuHeight = message.senderId === user.id ? 90 : 52;
-    setMessageMenuOpensUp(availableBelow < menuHeight && availableAbove > availableBelow);
     setMessageMenuId(message.id);
   };
 
@@ -3783,7 +4071,7 @@ function MessagesPage({
               messages.push(message);
             }
           });
-          setActiveConversation({ ...cached, messages: messages.slice(-10) });
+          setActiveConversation({ ...cached, messages: sortMessagesBySentTime(messages).slice(-10) });
           setError('');
           if (!isOnline) setLoadingConversation(false);
         }
@@ -3817,7 +4105,7 @@ function MessagesPage({
         if (preservedMessages.length) {
           mergedConversation = {
             ...result.conversation,
-            messages: [...result.conversation.messages, ...preservedMessages].slice(-10),
+            messages: sortMessagesBySentTime([...result.conversation.messages, ...preservedMessages]).slice(-10),
           };
         }
       } catch (storageError) {
@@ -3877,6 +4165,7 @@ function MessagesPage({
   useEffect(() => {
     pendingJumpMessageIdRef.current = '';
     setReplyingTo(null);
+    setPinDurationMessage(null);
   }, [conversationId, selectedRecipient]);
 
   useLayoutEffect(() => {
@@ -3900,24 +4189,60 @@ function MessagesPage({
     const positionMenu = () => {
       const menu = messageMenuRef.current;
       const bubble = menu?.closest('.chat-message-bubble');
+      const trigger = bubble?.querySelector('.chat-message-menu-toggle');
       const history = chatHistoryRef.current;
-      if (!menu || !bubble || !history) return;
+      if (!menu || !trigger || !history) return;
+
+      const triggerBounds = trigger.getBoundingClientRect();
+      const historyBounds = history.getBoundingClientRect();
+      const viewport = window.visualViewport;
+      const viewportTop = viewport?.offsetTop || 0;
+      const viewportLeft = viewport?.offsetLeft || 0;
+      const viewportBottom = viewportTop + (viewport?.height || window.innerHeight);
+      const viewportRight = viewportLeft + (viewport?.width || window.innerWidth);
+      const safeTop = Math.max(viewportTop + 8, historyBounds.top + 8);
+      const safeBottom = Math.min(viewportBottom - 8, historyBounds.bottom - 8);
+      const availableAbove = Math.max(0, triggerBounds.top - safeTop - 4);
+      const availableBelow = Math.max(0, safeBottom - triggerBounds.bottom - 4);
+      const naturalHeight = menu.scrollHeight;
+      const opensAbove = availableBelow < naturalHeight && availableAbove > availableBelow;
+      const availableHeight = opensAbove ? availableAbove : availableBelow;
+      const maxHeight = Math.max(0, Math.min(naturalHeight, availableHeight));
+      menu.style.maxHeight = `${maxHeight}px`;
 
       const menuBounds = menu.getBoundingClientRect();
-      const bubbleBounds = bubble.getBoundingClientRect();
-      const historyBounds = history.getBoundingClientRect();
-      const minLeft = historyBounds.left + 8;
-      const maxLeft = Math.max(minLeft, historyBounds.right - menuBounds.width - 8);
-      const desiredLeft = bubbleBounds.right - menuBounds.width;
+      const minLeft = Math.max(viewportLeft + 8, historyBounds.left + 8);
+      const maxLeft = Math.max(minLeft, Math.min(
+        viewportRight - menuBounds.width - 8,
+        historyBounds.right - menuBounds.width - 8
+      ));
+      const desiredLeft = triggerBounds.right - menuBounds.width;
       const left = Math.min(Math.max(desiredLeft, minLeft), maxLeft);
-      menu.style.left = `${left - bubbleBounds.left}px`;
+      const menuHeight = Math.min(menu.scrollHeight, maxHeight);
+      const desiredTop = opensAbove
+        ? triggerBounds.top - menuHeight - 4
+        : triggerBounds.bottom + 4;
+      const top = Math.min(Math.max(desiredTop, safeTop), Math.max(safeTop, safeBottom - menuHeight));
+      menu.style.top = `${top}px`;
       menu.style.right = 'auto';
+      menu.style.left = `${left}px`;
     };
 
     positionMenu();
+    const history = chatHistoryRef.current;
+    history?.addEventListener('scroll', positionMenu, { passive: true });
     window.addEventListener('resize', positionMenu);
-    return () => window.removeEventListener('resize', positionMenu);
-  }, [messageMenuId, messageMenuOpensUp]);
+    window.addEventListener('scroll', positionMenu, true);
+    window.visualViewport?.addEventListener('resize', positionMenu);
+    window.visualViewport?.addEventListener('scroll', positionMenu);
+    return () => {
+      history?.removeEventListener('scroll', positionMenu);
+      window.removeEventListener('resize', positionMenu);
+      window.removeEventListener('scroll', positionMenu, true);
+      window.visualViewport?.removeEventListener('resize', positionMenu);
+      window.visualViewport?.removeEventListener('scroll', positionMenu);
+    };
+  }, [messageMenuId]);
 
   useEffect(() => {
     if (user.isActive !== false) return;
@@ -4013,6 +4338,7 @@ function MessagesPage({
     const clientMessageId = window.crypto?.randomUUID
       ? window.crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const clientCreatedAt = new Date().toISOString();
     const queueCurrentMessage = async () => {
       const currentConversation = conversationId && activeConversation?.id === conversationId
         ? activeConversation
@@ -4042,18 +4368,20 @@ function MessagesPage({
           text: replyingTo.text,
           createdAt: replyingTo.createdAt,
         } : null,
-        createdAt: new Date().toISOString(),
+        createdAt: clientCreatedAt,
         readAt: null,
         pending: true,
       };
       setActiveConversation((current) => {
         const base = current && current.id === conversationSnapshot.id ? current : conversationSnapshot;
+        const messages = sortMessagesBySentTime([...(base.messages || []), localMessage]).slice(-10);
+        const latestMessage = messages[messages.length - 1];
         return {
           ...base,
-          messages: [...(base.messages || []), localMessage].slice(-10),
-          lastMessage: text,
-          lastMessageAt: localMessage.createdAt,
-          lastMessageSenderId: user.id,
+          messages,
+          lastMessage: latestMessage?.text || '',
+          lastMessageAt: latestMessage?.createdAt || null,
+          lastMessageSenderId: latestMessage?.senderId || '',
         };
       });
       try {
@@ -4067,7 +4395,7 @@ function MessagesPage({
           replyToMessageId: replyingTo?.id || '',
           message: localMessage,
           conversationSnapshot,
-          createdAt: Date.now(),
+          createdAt: Date.parse(clientCreatedAt),
         });
       } catch (queueError) {
         setActiveConversation((current) => {
@@ -4085,7 +4413,8 @@ function MessagesPage({
         throw queueError;
       }
       const updatedConversations = conversationsRef.current.map((conversation) =>
-        conversation.id === currentConversation?.id
+        conversation.id === currentConversation?.id &&
+          new Date(localMessage.createdAt).getTime() >= new Date(conversation.lastMessageAt || 0).getTime()
           ? {
             ...conversation,
             lastMessage: text,
@@ -4153,6 +4482,14 @@ function MessagesPage({
   );
   const isBlockedInSelectedSalon = ownerBlockedSalonIds.includes(ownerBlockSalonId);
   const isOwnerCustomerConversation = user.role === 'owner' && selectedChatParticipant?.role === 'user';
+  const messageInfoRecord = (activeConversation?.messages || []).find((message) => message.id === messageInfoId);
+  const activePinnedMessages = (activeConversation?.messages || [])
+    .filter((message) => isMessagePinned(message, messageClock))
+    .sort((first, second) => new Date(second.pinnedAt).getTime() - new Date(first.pinnedAt).getTime());
+  const formatMessageInfoTimestamp = (timestamp) => {
+    const date = timestamp ? new Date(timestamp) : null;
+    return date && Number.isFinite(date.getTime()) ? date.toLocaleString() : 'Not available';
+  };
 
   const changeAdminBlock = async () => {
     if (!selectedChatParticipant || !onAdminBlock) return;
@@ -4350,6 +4687,33 @@ function MessagesPage({
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
               </button>
             </header>
+            {activePinnedMessages.length > 0 && <div className="messages-pinned-strip" role="group" aria-label="Pinned messages">
+              {activePinnedMessages.map((message, index) => {
+                const pinnedAt = new Date(message.pinnedAt);
+                const expiresAt = message.pinnedDuration === 'always'
+                  ? null
+                  : message.pinnedExpiresAt
+                    ? new Date(message.pinnedExpiresAt)
+                    : new Date(pinnedAt.getTime() + (MESSAGE_PIN_DURATIONS[message.pinnedDuration] || MESSAGE_PIN_DURATIONS['24h']));
+                const durationLabel = MESSAGE_PIN_DURATION_CHOICES.find((choice) => choice.value === message.pinnedDuration)?.label || '24 hours';
+                return <button
+                  key={message.id}
+                  type="button"
+                  className="messages-pinned-item"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    scrollToMessage(message.id);
+                  }}
+                  aria-label={`Jump to pinned message ${index + 1}: ${message.text}`}
+                  title={`Jump to pinned message; pinned for ${durationLabel}${expiresAt && Number.isFinite(expiresAt.getTime()) ? `; expires ${expiresAt.toLocaleString()}` : ''}`}
+                >
+                  <ChatMessageMenuIcon name="pin" />
+                  <span><strong>{index === 0 ? 'Pinned message' : `Pinned message ${index + 1}`}</strong><small>{message.text}</small></span>
+                  {Number.isFinite(pinnedAt.getTime()) && <time dateTime={pinnedAt.toISOString()}>{pinnedAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>}
+                </button>;
+              })}
+            </div>}
             {isDeletedChat && <p className="deleted-chat-notice" role="status">This account was permanently deleted. Chat history remains available, but messaging, calling, replies, and message actions are disabled.</p>}
             <div className="messages-chat-history-wrap">
               <div
@@ -4361,21 +4725,35 @@ function MessagesPage({
                 }}
                 aria-live="polite"
               >
-              {activeConversation?.messages.map((message) => {
+              {selectionMode && <div className="chat-message-selection-toolbar" role="toolbar" aria-label="Selected message actions">
+                <strong>{selectedMessageIds.length} selected</strong>
+                <button type="button" onClick={copySelectedMessages} disabled={!selectedMessageIds.length}>
+                  <ChatMessageMenuIcon name="copy" />Copy
+                </button>
+                <button type="button" onClick={cancelMessageSelection}>Cancel</button>
+              </div>}
+              {messageActionNotice && <p className="chat-message-action-status" role="status">{messageActionNotice}</p>}
+              {(activeConversation?.messages || []).map((message, messageIndex, allMessages) => {
                 const referencedMessage = message.replyTo
                   ? activeConversation.messages.find((item) => item.id === message.replyTo.messageId)
                   : null;
-                const replyAuthor = message.replyTo?.senderId === user.id
+                const replySenderId = String(message.replyTo?.senderId || referencedMessage?.senderId || '');
+                const replyAuthor = replySenderId === String(user.id)
                   ? 'You'
                   : selectedChatParticipant?.name || 'Message';
+                const previousMessage = allMessages.slice(0, messageIndex).reverse()
+                  .find((item) => !item.referenceSnapshot);
+                const hasMessageTail = !message.referenceSnapshot &&
+                  (!previousMessage || String(previousMessage.senderId) !== String(message.senderId));
                 const status = message.pending ? 'queued' : message.syncError ? 'failed' : message.readAt ? 'read' : message.deliveredAt ? 'delivered' : 'sent';
                 const statusLabel = {
                   queued: 'Waiting to send',
                   failed: 'Message not sent',
                   sent: 'Sent',
                   delivered: 'Delivered',
-                  read: 'Read',
+                  read: 'Seen',
                 }[status];
+                const messageTimestamp = new Date(message.editedAt || message.createdAt);
                 return <div
                   key={message.id}
                   id={`chat-message-${message.id}`}
@@ -4383,49 +4761,108 @@ function MessagesPage({
                     if (element) messageElementsRef.current.set(message.id, element);
                     else messageElementsRef.current.delete(message.id);
                   }}
-                  className={`chat-message ${message.senderId === user.id ? 'sent' : 'received'} ${message.senderId === user.id && message.readAt ? 'is-read' : ''} ${messageMenuId === message.id ? 'is-menu-open' : ''}`}
+                  className={`chat-message ${message.senderId === user.id ? 'sent' : 'received'} ${message.senderId === user.id && message.readAt ? 'is-read' : ''} ${selectedMessageIds.includes(message.id) ? 'is-selected' : ''} ${messageMenuId === message.id ? 'is-menu-open' : ''} ${deletingMessageId === message.id ? 'is-deleting' : ''} ${message.replyTo ? 'has-reply' : ''} ${hasMessageTail ? 'has-message-tail' : ''}`}
                   onPointerDown={(event) => { if (!isDeletedChat) beginMessageSwipe(event, message); }}
                   onPointerUp={(event) => { if (!isDeletedChat) finishMessageSwipe(event, message); }}
                   onPointerCancel={() => { swipeStartRef.current = null; }}
                 >
-                  {message.replyTo && <button
-                    className="chat-message-quote"
-                    type="button"
-                    onClick={() => jumpToMessage(message.replyTo, message.id)}
-                    aria-label={`Jump to message from ${replyAuthor}`}
-                    title="Jump to referenced message"
-                  >
-                    <strong>{replyAuthor}</strong><span>{message.replyTo.text}</span>
-                  </button>}
-                  <div className="chat-message-bubble">
-                    <p>{message.text}</p>
-                    {!message.referenceSnapshot && !isDeletedChat && <div className="chat-message-menu-wrap">
-                      <button
-                        className="chat-message-menu-toggle"
-                        type="button"
-                        aria-label="Message options"
-                        aria-haspopup="menu"
-                        aria-expanded={messageMenuId === message.id}
-                        title="Message options"
-                        onClick={(event) => toggleMessageMenu(event, message)}
-                      >
-                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
-                      </button>
-                      {messageMenuId === message.id && <div ref={messageMenuRef} className={`chat-message-menu${messageMenuOpensUp ? ' opens-up' : ''}`} role="menu">
-                        <button type="button" role="menuitem" onClick={() => chooseReplyTarget(message)}>Reply</button>
-                        {message.senderId === user.id && <button
+                  <div className={`chat-message-card${message.replyTo ? ' has-reply' : ''}`}>
+                    {message.replyTo && <button
+                      className="chat-message-quote"
+                      type="button"
+                      onClick={() => jumpToMessage(message.replyTo, message.id)}
+                      aria-label={`Jump to message from ${replyAuthor}`}
+                      title="Jump to referenced message"
+                    >
+                      <strong>{replyAuthor}</strong><span>{message.replyTo.text}</span>
+                    </button>}
+                    <div className="chat-message-bubble">
+                        {editingMessageId === message.id
+                          ? <form className="chat-message-edit-form" onSubmit={(event) => saveEditedMessage(event, message)}>
+                            <textarea
+                              value={editDraft}
+                              onChange={(event) => setEditDraft(event.target.value)}
+                              maxLength={2000}
+                              aria-label="Edit message"
+                              autoFocus
+                              required
+                            />
+                            <div>
+                              <button type="submit" disabled={savingMessageId === message.id || !editDraft.trim() || !isOnline}>
+                                {savingMessageId === message.id ? 'Saving…' : 'Save'}
+                              </button>
+                              <button type="button" onClick={() => { setEditingMessageId(''); setEditDraft(''); }} disabled={savingMessageId === message.id}>Cancel</button>
+                            </div>
+                          </form>
+                          : <p>{message.text}</p>}
+                        {deletingMessageId === message.id && <span className="chat-message-deleting" role="status">
+                          <span className="inline-loading-spinner" aria-hidden="true" />Deleting message…
+                        </span>}
+                        {!message.referenceSnapshot && !isDeletedChat && <div className="chat-message-menu-wrap">
+                          <button
+                            className="chat-message-menu-toggle"
                             type="button"
-                            role="menuitem"
-                            className="button-delete-action"
-                            disabled={Boolean(deletingMessageId)}
-                            onClick={() => deleteMessage(message)}
-                          >{deletingMessageId === message.id ? 'Deleting…' : 'Delete'}</button>}
+                            aria-label="Message options"
+                            aria-haspopup="menu"
+                            aria-expanded={messageMenuId === message.id}
+                            title="Message options"
+                            onClick={(event) => toggleMessageMenu(event, message)}
+                          >
+                            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+                          </button>
+                          {messageMenuId === message.id && <div ref={messageMenuRef} className="chat-message-menu" role="menu">
+                            {message.senderId === user.id && !message.pending && !message.syncError && <button type="button" role="menuitem" onClick={() => showMessageInfo(message)}>
+                              <ChatMessageMenuIcon name="info" />Info
+                            </button>}
+                            <button type="button" role="menuitem" onClick={() => chooseReplyTarget(message)}>
+                              <ChatMessageMenuIcon name="reply" />Reply
+                            </button>
+                            <button type="button" role="menuitem" onClick={() => copyMessageTexts([message])}>
+                              <ChatMessageMenuIcon name="copy" />Copy
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => handleMessagePinAction(message)}
+                              disabled={!isOnline || Boolean(pinningMessageId) || message.pending || Boolean(message.syncError)}
+                            >
+                              <ChatMessageMenuIcon name="pin" />{isMessagePinned(message, messageClock) ? 'Unpin' : 'Pin'}
+                            </button>
+                            <button type="button" role="menuitem" onClick={() => startMessageSelection(message)}>
+                              <ChatMessageMenuIcon name="select" />Select
+                            </button>
+                            {canEditMessage(message) && <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => beginEditMessage(message)}
+                              disabled={Boolean(savingMessageId) || !isOnline}
+                            ><ChatMessageMenuIcon name="edit" />Edit</button>}
+                            {message.senderId === user.id && <button
+                              type="button"
+                              role="menuitem"
+                              disabled={Boolean(deletingMessageId)}
+                              onClick={() => deleteMessage(message)}
+                            ><ChatMessageMenuIcon name="delete" />{deletingMessageId === message.id ? 'Deleting…' : 'Delete'}</button>}
+                          </div>}
                       </div>}
-                    </div>}
+                    </div>
                   </div>
                   {message.syncError && <small className="form-error" role="status">Not sent: {message.syncError}</small>}
                   <div className="chat-message-footer">
-                    <time>{new Date(message.createdAt).toLocaleString()}</time>
+                    {selectionMode && !message.referenceSnapshot && <button
+                      type="button"
+                      className="chat-message-select-toggle"
+                      aria-label={selectedMessageIds.includes(message.id) ? 'Deselect message' : 'Select message'}
+                      aria-pressed={selectedMessageIds.includes(message.id)}
+                      onClick={() => toggleSelectedMessage(message.id)}
+                    >
+                      {selectedMessageIds.includes(message.id) && <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8 3 3 7-7" /></svg>}
+                    </button>}
+                    {isMessagePinned(message, messageClock) && <span className="chat-message-pin-indicator" role="img" title="Pinned message" aria-label="Pinned message">
+                      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 3h6l-1 4 3 2v2H5V9l3-2-1-4Z" /><path d="M10 11v6" /></svg>
+                    </span>}
+                    <time dateTime={messageTimestamp.toISOString()}>{messageTimestamp.toLocaleString()}</time>
+                    {message.editedAt && <small className="chat-message-edited" title={`Edited ${messageTimestamp.toLocaleString()}`}>Edited</small>}
                     {message.senderId === user.id && !message.referenceSnapshot && <span className={`chat-message-status is-${status}`} role="img" aria-label={statusLabel} title={statusLabel}>
                       {status === 'queued' ? (
                         <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" /><path d="M8 4.5V8l2.5 1.5" /></svg>
@@ -4457,6 +4894,67 @@ function MessagesPage({
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6" /></svg>
               </button>
             </form>
+          </div>}
+          {pinDurationMessage && <div
+            className="dialog-backdrop auth-dialog-backdrop"
+            role="presentation"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) setPinDurationMessage(null);
+            }}
+          >
+            <section className="auth-dialog chat-pin-duration-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-pin-duration-title">
+              <h2 id="chat-pin-duration-title">Pin message</h2>
+              <p>Choose how long this message stays pinned.</p>
+              <fieldset className="chat-pin-duration-options">
+                <legend>Pin for</legend>
+                {MESSAGE_PIN_DURATION_CHOICES.map((choice) => <label key={choice.value}>
+                  <input
+                    type="radio"
+                    name="chat-pin-duration"
+                    value={choice.value}
+                    checked={pinDurationChoice === choice.value}
+                    onChange={() => setPinDurationChoice(choice.value)}
+                  />
+                  <span>{choice.label}</span>
+                </label>)}
+              </fieldset>
+              <div className="chat-pin-duration-actions">
+                <button type="button" className="button button-soft" onClick={() => setPinDurationMessage(null)}>Cancel</button>
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={Boolean(pinningMessageId)}
+                  onClick={() => {
+                    const message = pinDurationMessage;
+                    setPinDurationMessage(null);
+                    if (message) setMessagePin(message, true, pinDurationChoice);
+                  }}
+                >Pin message</button>
+              </div>
+            </section>
+          </div>}
+          {messageInfoId && <div
+            className="dialog-backdrop auth-dialog-backdrop"
+            onClick={(event) => {
+              if (event.target === event.currentTarget) setMessageInfoId('');
+            }}
+          >
+            <section className="auth-dialog chat-message-info-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-message-info-title">
+              <button className="chat-message-info-close" type="button" aria-label="Close message info" onClick={() => setMessageInfoId('')}>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15" /></svg>
+              </button>
+              <h2 id="chat-message-info-title">Message info</h2>
+              {messageInfoRecord
+                ? <>
+                  <p className="chat-message-info-preview">{messageInfoRecord.text}</p>
+                  <dl className="chat-message-info-list">
+                    <div><dt>Sent</dt><dd>{formatMessageInfoTimestamp(messageInfoRecord.createdAt)}</dd></div>
+                    <div><dt>Delivered</dt><dd>{messageInfoRecord.deliveredAt ? formatMessageInfoTimestamp(messageInfoRecord.deliveredAt) : 'Not delivered yet'}</dd></div>
+                    <div><dt>Seen</dt><dd>{messageInfoRecord.readAt ? formatMessageInfoTimestamp(messageInfoRecord.readAt) : 'Not seen yet'}</dd></div>
+                  </dl>
+                </>
+                : <p role="status">This message is no longer available in the open conversation.</p>}
+            </section>
           </div>}
           {error && !activeConversation && !selectedRecipient && <p className="form-error messages-page-error" role="alert">{error}</p>}
         </section>
@@ -6386,6 +6884,7 @@ function App() {
                 message: queuedMessage.text,
                 replyToMessageId: queuedMessage.replyToMessageId || undefined,
                 clientMessageId: queuedMessage.clientMessageId,
+                clientCreatedAt: queuedMessage.message.createdAt,
               }),
             });
             if (!result?.sentMessage) throw new ApiNetworkError();
