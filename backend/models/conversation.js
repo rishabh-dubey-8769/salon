@@ -18,8 +18,13 @@ const messageSchema = new mongoose.Schema(
     clientMessageId: { type: String, maxlength: 80 },
     replyTo: { type: replyReferenceSchema, default: null },
     createdAt: { type: Date, required: true, default: Date.now },
+    editedAt: { type: Date, default: null },
     deliveredAt: { type: Date, default: null },
     readAt: { type: Date, default: null },
+    pinnedAt: { type: Date, default: null },
+    pinnedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    pinnedExpiresAt: { type: Date, default: null },
+    pinnedDuration: { type: String, enum: ['1h', '24h', '7d', 'always'], default: null },
   },
   { versionKey: false }
 );

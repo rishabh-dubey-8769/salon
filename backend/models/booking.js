@@ -77,6 +77,7 @@ const bookingSchema = new mongoose.Schema(
   { timestamps: true, versionKey: false }
 );
 
+
 bookingSchema.index({ salonId: 1, status: 1, priority: -1, queueSequence: 1 });
 bookingSchema.index({ userId: 1, status: 1 });
 bookingSchema.index({ userId: 1, createdAt: -1 });

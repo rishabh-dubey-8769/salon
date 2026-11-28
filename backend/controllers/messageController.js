@@ -12,6 +12,13 @@ const validClientMessageId = (value) => value === undefined || value === null ||
   (typeof value === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value));
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const MESSAGE_PUSH_PREVIEW_LENGTH = 140;
+const MESSAGE_EDIT_WINDOW_MS = 5 * 60 * 1000;
+const MESSAGE_PIN_DURATIONS = {
+  '1h': 60 * 60 * 1000,
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  always: null,
+};
 
 const messagePushPreview = (message) => {
   const normalizedMessage = message.replace(/\s+/g, ' ').trim();
@@ -43,6 +50,35 @@ const presentReplyTo = (replyTo) => replyTo?.messageId
     createdAt: replyTo.createdAt,
   }
   : null;
+const presentPinMetadata = (message) => {
+  const pinnedAt = message.pinnedAt ? new Date(message.pinnedAt) : null;
+  if (!pinnedAt || !Number.isFinite(pinnedAt.getTime())) {
+    return { pinnedAt: null, pinnedBy: null, pinnedExpiresAt: null, pinnedDuration: null };
+  }
+  const pinnedDuration = Object.prototype.hasOwnProperty.call(MESSAGE_PIN_DURATIONS, message.pinnedDuration)
+    ? message.pinnedDuration
+    : '24h';
+  if (pinnedDuration === 'always') {
+    return {
+      pinnedAt,
+      pinnedBy: message.pinnedBy?.toString() || null,
+      pinnedExpiresAt: null,
+      pinnedDuration,
+    };
+  }
+  const pinnedExpiresAt = message.pinnedExpiresAt
+    ? new Date(message.pinnedExpiresAt)
+    : new Date(pinnedAt.getTime() + MESSAGE_PIN_DURATIONS[pinnedDuration]);
+  if (!Number.isFinite(pinnedExpiresAt.getTime()) || pinnedExpiresAt.getTime() <= Date.now()) {
+    return { pinnedAt: null, pinnedBy: null, pinnedExpiresAt: null, pinnedDuration: null };
+  }
+  return {
+    pinnedAt,
+    pinnedBy: message.pinnedBy?.toString() || null,
+    pinnedExpiresAt,
+    pinnedDuration,
+  };
+};
 const presentSentMessage = (message, senderId, recipientId) => ({
   id: message._id.toString(),
   senderId: senderId.toString(),
@@ -51,8 +87,10 @@ const presentSentMessage = (message, senderId, recipientId) => ({
   ...(message.clientMessageId ? { clientMessageId: message.clientMessageId } : {}),
   replyTo: presentReplyTo(message.replyTo),
   createdAt: message.createdAt,
+  editedAt: message.editedAt || null,
   deliveredAt: message.deliveredAt || null,
   readAt: message.readAt || null,
+  ...presentPinMetadata(message),
 });
 
 const getOrCreateConversation = async (firstId, secondId) => {
@@ -70,18 +108,79 @@ const getOrCreateConversation = async (firstId, secondId) => {
   }
 };
 
-const appendMessage = async (conversation, senderId, recipientId, text, replyToMessage = null, clientMessageId = '') => {
+const updateLatestMessageMetadata = async (conversationId, message) => {
+  const result = await Conversation.updateOne(
+    { _id: conversationId },
+    [{
+      $set: {
+        lastMessage: {
+          $cond: [
+            {
+              $or: [
+                { $eq: [{ $ifNull: ['$lastMessageAt', null] }, null] },
+                { $lte: ['$lastMessageAt', message.createdAt] },
+              ],
+            },
+            message.text,
+            '$lastMessage',
+          ],
+        },
+        lastMessageAt: {
+          $cond: [
+            {
+              $or: [
+                { $eq: [{ $ifNull: ['$lastMessageAt', null] }, null] },
+                { $lte: ['$lastMessageAt', message.createdAt] },
+              ],
+            },
+            message.createdAt,
+            '$lastMessageAt',
+          ],
+        },
+        lastMessageSenderId: {
+          $cond: [
+            {
+              $or: [
+                { $eq: [{ $ifNull: ['$lastMessageAt', null] }, null] },
+                { $lte: ['$lastMessageAt', message.createdAt] },
+              ],
+            },
+            message.senderId,
+            '$lastMessageSenderId',
+          ],
+        },
+      },
+    }]
+  );
+  if (!result.matchedCount) {
+    throw new Error('The conversation could not be updated. Please try again.');
+  }
+};
+
+const appendMessage = async (
+  conversation,
+  senderId,
+  recipientId,
+  text,
+  replyToMessage = null,
+  clientMessageId = '',
+  clientCreatedAt = null
+) => {
   if (clientMessageId) {
     const existingMessage = conversation.messages.find((item) =>
       item.clientMessageId === clientMessageId && item.senderId.equals(senderId)
     );
-    if (existingMessage) return { message: existingMessage, created: false };
+    if (existingMessage) {
+      await updateLatestMessageMetadata(conversation._id, existingMessage);
+      return { message: existingMessage, created: false };
+    }
   }
   const message = {
+    _id: new mongoose.Types.ObjectId(),
     senderId,
     recipientId,
     text: text.trim(),
-    createdAt: new Date(),
+    createdAt: clientCreatedAt || new Date(),
     readAt: null,
   };
   if (clientMessageId) message.clientMessageId = clientMessageId;
@@ -98,11 +197,12 @@ const appendMessage = async (conversation, senderId, recipientId, text, replyToM
   const updated = await Conversation.findOneAndUpdate(
     filter,
     {
-      $push: { messages: { $each: [message], $slice: -10 } },
-      $set: {
-        lastMessage: message.text,
-        lastMessageAt: message.createdAt,
-        lastMessageSenderId: senderId,
+      $push: {
+        messages: {
+          $each: [message],
+          $sort: { createdAt: 1, _id: 1 },
+          $slice: -10,
+        },
       },
     },
     { new: true, runValidators: true }
@@ -112,10 +212,24 @@ const appendMessage = async (conversation, senderId, recipientId, text, replyToM
     const existingMessage = currentConversation?.messages.find((item) =>
       item.clientMessageId === clientMessageId && item.senderId.equals(senderId)
     );
-    if (existingMessage) return { message: existingMessage, created: false };
+    if (existingMessage) {
+      await updateLatestMessageMetadata(conversation._id, existingMessage);
+      return { message: existingMessage, created: false };
+    }
   }
   if (!updated) throw new Error('The conversation could not be updated. Please try again.');
-  return { message: updated.messages[updated.messages.length - 1], created: true };
+  await updateLatestMessageMetadata(conversation._id, message);
+  const savedMessage = updated.messages.find((item) => item._id.equals(message._id));
+  if (!savedMessage) throw new Error('The sent message could not be confirmed. Please try again.');
+  return { message: savedMessage, created: true };
+};
+
+const getClientCreatedAt = (value) => {
+  if (value === undefined || value === null || value === '') return new Date();
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(value)) return null;
+  const parsedAt = new Date(value);
+  if (Number.isNaN(parsedAt.getTime())) return null;
+  return parsedAt.getTime() <= Date.now() ? parsedAt : new Date();
 };
 
 const notifyMessageRecipient = (recipientId, senderName, conversationId, messageId, messageText) => {
@@ -272,9 +386,14 @@ const presentConversation = (conversation, userId, viewerRole) => {
     text: message.text,
     replyTo: presentReplyTo(message.replyTo),
     createdAt: message.createdAt,
+    editedAt: message.editedAt || null,
     deliveredAt: message.deliveredAt,
     readAt: message.readAt,
-  }));
+    ...presentPinMetadata(message),
+  })).sort((first, second) =>
+    new Date(first.createdAt).getTime() - new Date(second.createdAt).getTime() ||
+    first.id.localeCompare(second.id)
+  );
   return {
     id: conversation._id.toString(),
     participant: visibleParticipant,
@@ -294,6 +413,10 @@ const sendTo = async (req, res, next, recipient) => {
     if (!validClientMessageId(req.body.clientMessageId)) {
       return res.status(400).json({ success: false, message: 'Invalid message sync identifier.' });
     }
+    const clientCreatedAt = getClientCreatedAt(req.body.clientCreatedAt);
+    if (!clientCreatedAt) {
+      return res.status(400).json({ success: false, message: 'Invalid message timestamp.' });
+    }
     if (!recipient || (!recipient.isActive && req.user.role !== 'admin')) {
       return res.status(404).json({ success: false, message: 'The other account is unavailable.' });
     }
@@ -311,7 +434,8 @@ const sendTo = async (req, res, next, recipient) => {
       recipient._id,
       req.body.message,
       null,
-      req.body.clientMessageId || ''
+      req.body.clientMessageId || '',
+      clientCreatedAt
     );
     if (created) {
       notifyMessageRecipient(
@@ -641,6 +765,10 @@ const sendConversationMessage = async (req, res, next) => {
     if (!validClientMessageId(req.body.clientMessageId)) {
       return res.status(400).json({ success: false, message: 'Invalid message sync identifier.' });
     }
+    const clientCreatedAt = getClientCreatedAt(req.body.clientCreatedAt);
+    if (!clientCreatedAt) {
+      return res.status(400).json({ success: false, message: 'Invalid message timestamp.' });
+    }
     const conversation = await Conversation.findOne({
       _id: req.params.id,
       participantIds: req.user._id,
@@ -653,6 +781,7 @@ const sendConversationMessage = async (req, res, next) => {
       : null;
     if (existingMessage) {
       const recipientId = conversation.participantIds.find((id) => !id.equals(req.user._id));
+      await updateLatestMessageMetadata(conversation._id, existingMessage);
       return res.status(201).json({
         success: true,
         message: 'Message sent.',
@@ -697,7 +826,8 @@ const sendConversationMessage = async (req, res, next) => {
       recipient._id,
       req.body.message,
       replyToMessage,
-      req.body.clientMessageId || ''
+      req.body.clientMessageId || '',
+      clientCreatedAt
     );
     if (created) {
       notifyMessageRecipient(
@@ -712,6 +842,168 @@ const sendConversationMessage = async (req, res, next) => {
       success: true,
       message: 'Message sent.',
       sentMessage: presentSentMessage(message, req.user._id, recipient._id),
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const editConversationMessage = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id) || !mongoose.isValidObjectId(req.params.messageId)) {
+      return res.status(400).json({ success: false, message: 'Invalid conversation or message.' });
+    }
+    if (!validMessage(req.body.message)) {
+      return res.status(400).json({ success: false, message: 'Write a message of 1 to 2000 characters.' });
+    }
+
+    const now = Date.now();
+    const conversationId = new mongoose.Types.ObjectId(req.params.id);
+    const messageId = new mongoose.Types.ObjectId(req.params.messageId);
+    const conversation = await Conversation.findOne({
+      _id: conversationId,
+      participantIds: req.user._id,
+    });
+    if (!conversation) return res.status(404).json({ success: false, message: 'Message not found.' });
+    const message = conversation.messages.find((item) => item._id.equals(messageId));
+    if (!message) return res.status(404).json({ success: false, message: 'Message not found.' });
+    if (!message.senderId.equals(req.user._id)) {
+      return res.status(403).json({ success: false, message: 'You can only edit messages you sent.' });
+    }
+
+    const createdAt = new Date(message.createdAt).getTime();
+    if (!Number.isFinite(createdAt) || createdAt > now || now - createdAt > MESSAGE_EDIT_WINDOW_MS) {
+      return res.status(403).json({ success: false, message: 'Messages can only be edited within five minutes of sending.' });
+    }
+
+    const counterpartId = conversation.participantIds.find((participantId) => !participantId.equals(req.user._id));
+    const counterpart = await User.findById(counterpartId).select('role isDeleted');
+    if (!counterpart || (req.user.isActive === false && counterpart.role !== 'admin')) {
+      return res.status(404).json({ success: false, message: 'Message not found.' });
+    }
+    if (counterpart.isDeleted && req.user.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Chat actions are disabled because the other account was deleted.' });
+    }
+
+    const editedAt = new Date(now);
+    const result = await Conversation.updateOne(
+      {
+        _id: conversationId,
+        participantIds: req.user._id,
+        messages: {
+          $elemMatch: {
+            _id: messageId,
+            senderId: req.user._id,
+            createdAt: { $gte: new Date(now - MESSAGE_EDIT_WINDOW_MS), $lte: new Date(now) },
+          },
+        },
+      },
+      {
+        $set: {
+          'messages.$.text': req.body.message.trim(),
+          'messages.$.editedAt': editedAt,
+        },
+      }
+    );
+    if (!result.matchedCount) {
+      return res.status(403).json({ success: false, message: 'Messages can only be edited within five minutes of sending.' });
+    }
+    const latestMessage = [...conversation.messages].sort((first, second) =>
+      new Date(first.createdAt).getTime() - new Date(second.createdAt).getTime() ||
+      first._id.toString().localeCompare(second._id.toString())
+    ).at(-1);
+    if (latestMessage?._id.equals(messageId)) {
+      await Conversation.updateOne(
+        {
+          _id: conversationId,
+          lastMessageAt: message.createdAt,
+          lastMessageSenderId: req.user._id,
+          lastMessage: message.text,
+        },
+        { $set: { lastMessage: req.body.message.trim() } }
+      );
+    }
+
+    return res.json({
+      success: true,
+      editedMessage: {
+        id: message._id.toString(),
+        text: req.body.message.trim(),
+        createdAt: message.createdAt,
+        editedAt,
+      },
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const setConversationMessagePin = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id) || !mongoose.isValidObjectId(req.params.messageId)) {
+      return res.status(400).json({ success: false, message: 'Invalid conversation or message.' });
+    }
+    if (typeof req.body.pinned !== 'boolean') {
+      return res.status(400).json({ success: false, message: 'Choose whether to pin or unpin this message.' });
+    }
+    const requestedDuration = req.body.duration === undefined ? '24h' : req.body.duration;
+    if (req.body.pinned && !Object.prototype.hasOwnProperty.call(MESSAGE_PIN_DURATIONS, requestedDuration)) {
+      return res.status(400).json({ success: false, message: 'Choose a valid pin duration.' });
+    }
+
+    const conversationId = new mongoose.Types.ObjectId(req.params.id);
+    const messageId = new mongoose.Types.ObjectId(req.params.messageId);
+    const conversation = await Conversation.findOne({
+      _id: conversationId,
+      participantIds: req.user._id,
+    });
+    if (!conversation) return res.status(404).json({ success: false, message: 'Message not found.' });
+    const message = conversation.messages.find((item) => item._id.equals(messageId));
+    if (!message) return res.status(404).json({ success: false, message: 'Message not found.' });
+
+    const counterpartId = conversation.participantIds.find((participantId) => !participantId.equals(req.user._id));
+    const counterpart = await User.findById(counterpartId).select('role isDeleted');
+    if (!counterpart || (req.user.isActive === false && counterpart.role !== 'admin')) {
+      return res.status(404).json({ success: false, message: 'Message not found.' });
+    }
+    if (counterpart.isDeleted && req.user.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Chat actions are disabled because the other account was deleted.' });
+    }
+
+    const pinnedAt = req.body.pinned ? new Date() : null;
+    const pinnedBy = req.body.pinned ? req.user._id : null;
+    const pinnedDuration = req.body.pinned ? requestedDuration : null;
+    const pinnedExpiresAt = req.body.pinned && pinnedDuration !== 'always'
+      ? new Date(pinnedAt.getTime() + MESSAGE_PIN_DURATIONS[pinnedDuration])
+      : null;
+    const result = await Conversation.updateOne(
+      {
+        _id: conversationId,
+        participantIds: req.user._id,
+        messages: { $elemMatch: { _id: messageId } },
+      },
+      {
+        $set: {
+          'messages.$[targetMessage].pinnedAt': pinnedAt,
+          'messages.$[targetMessage].pinnedBy': pinnedBy,
+          'messages.$[targetMessage].pinnedExpiresAt': pinnedExpiresAt,
+          'messages.$[targetMessage].pinnedDuration': pinnedDuration,
+        },
+      },
+      { arrayFilters: [{ 'targetMessage._id': messageId }] }
+    );
+    if (!result.matchedCount) {
+      return res.status(404).json({ success: false, message: 'Message not found.' });
+    }
+    return res.json({
+      success: true,
+      pinnedMessage: {
+        id: messageId.toString(),
+        pinnedAt,
+        pinnedBy: pinnedBy?.toString() || null,
+        pinnedExpiresAt,
+        pinnedDuration,
+      },
     });
   } catch (error) {
     return next(error);
@@ -828,6 +1120,8 @@ module.exports = {
   getUnreadMessages,
   getConversation,
   sendConversationMessage,
+  editConversationMessage,
+  setConversationMessagePin,
   deleteConversationMessage,
   listRecipients,
 };

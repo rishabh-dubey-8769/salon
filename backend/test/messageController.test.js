@@ -12,6 +12,8 @@ const {
   listRecipients,
   startConversation,
   sendConversationMessage,
+  editConversationMessage,
+  setConversationMessagePin,
   deleteConversationMessage,
 } = require('../controllers/messageController');
 
@@ -46,6 +48,106 @@ test('conversation reads are restricted to its participants', async () => {
     assert.equal(response.body.message, 'Conversation not found.');
   } finally {
     Conversation.findOne = originalFindOne;
+  }
+});
+
+test('message pinning persists shared pin metadata and requires conversation membership', async () => {
+  const originals = {
+    findOne: Conversation.findOne,
+    updateOne: Conversation.updateOne,
+    userFindById: User.findById,
+  };
+  const participantId = new mongoose.Types.ObjectId();
+  const counterpartId = new mongoose.Types.ObjectId();
+  const outsiderId = new mongoose.Types.ObjectId();
+  const conversationId = new mongoose.Types.ObjectId();
+  const firstMessageId = new mongoose.Types.ObjectId();
+  const messageId = new mongoose.Types.ObjectId();
+  const conversation = {
+    participantIds: [participantId, counterpartId],
+    messages: [{ _id: firstMessageId }, { _id: messageId }],
+  };
+  let updateArguments;
+  let updateCount = 0;
+  Conversation.findOne = async (filter) => (
+    filter.participantIds.equals(participantId) ? conversation : null
+  );
+  Conversation.updateOne = async (...args) => {
+    updateCount += 1;
+    updateArguments = args;
+    return { matchedCount: 1 };
+  };
+  User.findById = () => ({ select: async () => ({ role: 'owner' }) });
+
+  try {
+    for (const { duration, expectedDuration, expectedExpiryMs } of [
+      { expectedDuration: '24h', expectedExpiryMs: 24 * 60 * 60 * 1000 },
+      { duration: '1h', expectedDuration: '1h', expectedExpiryMs: 60 * 60 * 1000 },
+      { duration: '24h', expectedDuration: '24h', expectedExpiryMs: 24 * 60 * 60 * 1000 },
+      { duration: '7d', expectedDuration: '7d', expectedExpiryMs: 7 * 24 * 60 * 60 * 1000 },
+      { duration: 'always', expectedDuration: 'always', expectedExpiryMs: null },
+    ]) {
+      const response = createResponse();
+      await setConversationMessagePin({
+        params: { id: conversationId.toString(), messageId: messageId.toString() },
+        body: duration ? { pinned: true, duration } : { pinned: true },
+        user: { _id: participantId, role: 'user', isActive: true },
+      }, response, (error) => { throw error; });
+
+      assert.equal(response.body.success, true);
+      assert.equal(response.body.pinnedMessage.id, messageId.toString());
+      assert.ok(response.body.pinnedMessage.pinnedAt instanceof Date);
+      assert.equal(response.body.pinnedMessage.pinnedDuration, expectedDuration);
+      assert.equal(response.body.pinnedMessage.pinnedBy, participantId.toString());
+      if (expectedExpiryMs === null) {
+        assert.equal(response.body.pinnedMessage.pinnedExpiresAt, null);
+      } else {
+        assert.equal(
+          response.body.pinnedMessage.pinnedExpiresAt.getTime() - response.body.pinnedMessage.pinnedAt.getTime(),
+          expectedExpiryMs
+        );
+      }
+      assert.deepEqual(updateArguments[0].messages, { $elemMatch: { _id: messageId } });
+      assert.equal(updateArguments[1].$set['messages.$[targetMessage].pinnedBy'], participantId);
+      assert.equal(updateArguments[1].$set['messages.$[targetMessage].pinnedDuration'], expectedDuration);
+      assert.equal(updateArguments[1].$set['messages.$[targetMessage].pinnedExpiresAt'], response.body.pinnedMessage.pinnedExpiresAt);
+      assert.deepEqual(updateArguments[2].arrayFilters, [{ 'targetMessage._id': messageId }]);
+    }
+
+    const unpinResponse = createResponse();
+    await setConversationMessagePin({
+      params: { id: conversationId.toString(), messageId: messageId.toString() },
+      body: { pinned: false },
+      user: { _id: participantId, role: 'user', isActive: true },
+    }, unpinResponse, (error) => { throw error; });
+    assert.equal(unpinResponse.body.pinnedMessage.pinnedAt, null);
+    assert.equal(unpinResponse.body.pinnedMessage.pinnedBy, null);
+    assert.equal(unpinResponse.body.pinnedMessage.pinnedExpiresAt, null);
+    assert.equal(unpinResponse.body.pinnedMessage.pinnedDuration, null);
+    assert.equal(updateArguments[1].$set['messages.$[targetMessage].pinnedAt'], null);
+    assert.equal(updateArguments[1].$set['messages.$[targetMessage].pinnedExpiresAt'], null);
+    assert.equal(updateArguments[1].$set['messages.$[targetMessage].pinnedDuration'], null);
+
+    const invalidDurationResponse = createResponse();
+    await setConversationMessagePin({
+      params: { id: conversationId.toString(), messageId: messageId.toString() },
+      body: { pinned: true, duration: 'forever' },
+      user: { _id: participantId, role: 'user', isActive: true },
+    }, invalidDurationResponse, (error) => { throw error; });
+    assert.equal(invalidDurationResponse.statusCode, 400);
+
+    const outsiderResponse = createResponse();
+    await setConversationMessagePin({
+      params: { id: conversationId.toString(), messageId: messageId.toString() },
+      body: { pinned: true },
+      user: { _id: outsiderId, role: 'user', isActive: true },
+    }, outsiderResponse, (error) => { throw error; });
+    assert.equal(outsiderResponse.statusCode, 404);
+    assert.equal(updateCount, 6);
+  } finally {
+    Conversation.findOne = originals.findOne;
+    Conversation.updateOne = originals.updateOne;
+    User.findById = originals.userFindById;
   }
 });
 
@@ -120,6 +222,84 @@ test('message deletion is sender-only and clears stored quote snapshots', async 
   }
 });
 
+test('message editing is sender-only and allows exactly five minutes but not one millisecond more', async () => {
+  const originals = {
+    findOne: Conversation.findOne,
+    updateOne: Conversation.updateOne,
+    userFindById: User.findById,
+    dateNow: Date.now,
+  };
+  const senderId = new mongoose.Types.ObjectId();
+  const recipientId = new mongoose.Types.ObjectId();
+  const conversationId = new mongoose.Types.ObjectId();
+  const messageId = new mongoose.Types.ObjectId();
+  const fixedNow = new Date('2026-05-04T10:00:00.000Z').getTime();
+  let updateCount = 0;
+  const message = {
+    _id: messageId,
+    senderId,
+    createdAt: new Date(fixedNow - 5 * 60 * 1000),
+    text: 'Original',
+  };
+  const updates = [];
+  Conversation.findOne = async () => ({
+    participantIds: [senderId, recipientId],
+    messages: [message],
+  });
+  Conversation.updateOne = async (...args) => {
+    updates.push(args);
+    updateCount += 1;
+    return { matchedCount: 1 };
+  };
+  User.findById = () => ({ select: async () => ({ role: 'owner' }) });
+  Date.now = () => fixedNow;
+
+  try {
+    const boundaryResponse = createResponse();
+    await editConversationMessage({
+      params: { id: conversationId.toString(), messageId: messageId.toString() },
+      user: { _id: senderId, role: 'user', isActive: true },
+      body: { message: '  Edited at boundary  ' },
+    }, boundaryResponse, (error) => { throw error; });
+
+    assert.equal(boundaryResponse.statusCode, 200);
+    assert.equal(boundaryResponse.body.editedMessage.text, 'Edited at boundary');
+    assert.equal(boundaryResponse.body.editedMessage.editedAt.toISOString(), new Date(fixedNow).toISOString());
+    assert.deepEqual(Object.keys(updates[0][1].$set).sort(), [
+      'messages.$.editedAt',
+      'messages.$.text',
+    ]);
+    assert.equal(updateCount, 2);
+
+    message.createdAt = new Date(fixedNow - 5 * 60 * 1000 - 1);
+    const expiredResponse = createResponse();
+    await editConversationMessage({
+      params: { id: conversationId.toString(), messageId: messageId.toString() },
+      user: { _id: senderId, role: 'user', isActive: true },
+      body: { message: 'Too late' },
+    }, expiredResponse, (error) => { throw error; });
+    assert.equal(expiredResponse.statusCode, 403);
+    assert.equal(updateCount, 2);
+
+    message.createdAt = new Date(fixedNow - 60 * 1000);
+    message.senderId = recipientId;
+    const receivedResponse = createResponse();
+    await editConversationMessage({
+      params: { id: conversationId.toString(), messageId: messageId.toString() },
+      user: { _id: senderId, role: 'user', isActive: true },
+      body: { message: 'Not my message' },
+    }, receivedResponse, (error) => { throw error; });
+    assert.equal(receivedResponse.statusCode, 403);
+    assert.match(receivedResponse.body.message, /only edit messages you sent/i);
+    assert.equal(updateCount, 2);
+  } finally {
+    Conversation.findOne = originals.findOne;
+    Conversation.updateOne = originals.updateOne;
+    User.findById = originals.userFindById;
+    Date.now = originals.dateNow;
+  }
+});
+
 test('conversation reads return reply snapshots for quote navigation', async () => {
   const originals = {
     findOne: Conversation.findOne,
@@ -134,6 +314,8 @@ test('conversation reads return reply snapshots for quote navigation', async () 
   const sourceMessageId = new mongoose.Types.ObjectId();
   const deliveredAt = new Date('2026-01-02T03:04:06.000Z');
   const readAt = new Date('2026-01-02T03:04:07.000Z');
+  const pinnedAt = new Date(Date.now() - 60 * 60 * 1000);
+  const pinnedBy = new mongoose.Types.ObjectId();
   let readUpdate;
   const conversation = {
     _id: conversationId,
@@ -160,6 +342,8 @@ test('conversation reads return reply snapshots for quote navigation', async () 
       createdAt: new Date(),
       deliveredAt,
       readAt,
+      pinnedAt,
+      pinnedBy,
     }],
   };
   let findCount = 0;
@@ -190,11 +374,42 @@ test('conversation reads return reply snapshots for quote navigation', async () 
     });
     assert.equal(response.body.conversation.messages[0].deliveredAt, deliveredAt);
     assert.equal(response.body.conversation.messages[0].readAt, readAt);
+    assert.equal(response.body.conversation.messages[0].pinnedAt.getTime(), pinnedAt.getTime());
+    assert.equal(response.body.conversation.messages[0].pinnedBy, pinnedBy.toString());
+    assert.equal(response.body.conversation.messages[0].pinnedDuration, '24h');
+    assert.equal(
+      response.body.conversation.messages[0].pinnedExpiresAt.getTime(),
+      pinnedAt.getTime() + 24 * 60 * 60 * 1000
+    );
     assert.deepEqual(Object.keys(readUpdate[1].$set).sort(), [
       'messages.$[delivered].deliveredAt',
       'messages.$[read].readAt',
     ]);
     assert.equal(readUpdate[2].arrayFilters.length, 2);
+
+    populatedConversation.messages[0].pinnedExpiresAt = new Date(Date.now() - 1);
+    findCount = 0;
+    const expiredResponse = createResponse();
+    await getConversation({
+      params: { id: conversationId.toString() },
+      user: { _id: viewerId, role: 'admin', isActive: true },
+    }, expiredResponse, (error) => { throw error; });
+    assert.equal(expiredResponse.body.conversation.messages[0].pinnedAt, null);
+    assert.equal(expiredResponse.body.conversation.messages[0].pinnedBy, null);
+    assert.equal(expiredResponse.body.conversation.messages[0].pinnedExpiresAt, null);
+    assert.equal(expiredResponse.body.conversation.messages[0].pinnedDuration, null);
+
+    populatedConversation.messages[0].pinnedDuration = 'always';
+    populatedConversation.messages[0].pinnedExpiresAt = null;
+    findCount = 0;
+    const alwaysPinnedResponse = createResponse();
+    await getConversation({
+      params: { id: conversationId.toString() },
+      user: { _id: viewerId, role: 'admin', isActive: true },
+    }, alwaysPinnedResponse, (error) => { throw error; });
+    assert.equal(alwaysPinnedResponse.body.conversation.messages[0].pinnedAt.getTime(), pinnedAt.getTime());
+    assert.equal(alwaysPinnedResponse.body.conversation.messages[0].pinnedDuration, 'always');
+    assert.equal(alwaysPinnedResponse.body.conversation.messages[0].pinnedExpiresAt, null);
   } finally {
     Conversation.findOne = originals.findOne;
     Conversation.updateOne = originals.updateOne;
@@ -582,6 +797,7 @@ test('admin recipient search includes account identifiers and contact numbers on
 test('sending a chat message keeps only the latest ten messages', async () => {
   const originalFindOne = Conversation.findOne;
   const originalFindOneAndUpdate = Conversation.findOneAndUpdate;
+  const originalUpdateOne = Conversation.updateOne;
   const originalUserFindOne = User.findOne;
   const originalSendPushToUsers = webPush.sendPushToUsers;
   const senderId = new mongoose.Types.ObjectId();
@@ -600,14 +816,10 @@ test('sending a chat message keeps only the latest ten messages', async () => {
     updateFilter = filter;
     update = changes;
     return {
-      messages: [{
-        _id: messageId,
-        text: 'Hello',
-        createdAt: new Date(),
-        readAt: null,
-      }],
+      messages: changes.$push.messages.$each,
     };
   };
+  Conversation.updateOne = async () => ({ matchedCount: 1 });
   User.findOne = () => ({
     select: async () => ({ _id: recipientId, isActive: true, role: 'owner' }),
   });
@@ -618,7 +830,7 @@ test('sending a chat message keeps only the latest ten messages', async () => {
     await sendConversationMessage({
       params: { id: conversationId.toString() },
       user: { _id: senderId, role: 'user', isActive: true },
-      body: { message: '  Hello  ' },
+      body: { message: '  Hello  ', clientCreatedAt: '2026-01-02T03:04:05.000Z' },
     }, response, (error) => {
       throw error;
     });
@@ -627,12 +839,15 @@ test('sending a chat message keeps only the latest ten messages', async () => {
     assert.equal(response.body.sentMessage.text, 'Hello');
     assert.deepEqual(updateFilter.participantIds.$all, [senderId, recipientId]);
     assert.equal(update.$push.messages.$slice, -10);
+    assert.deepEqual(update.$push.messages.$sort, { createdAt: 1, _id: 1 });
+    assert.equal(response.body.sentMessage.createdAt.toISOString(), '2026-01-02T03:04:05.000Z');
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(pushes.length, 1);
     assert.equal(pushes[0][0].conversationId, conversationId.toString());
   } finally {
     Conversation.findOne = originalFindOne;
     Conversation.findOneAndUpdate = originalFindOneAndUpdate;
+    Conversation.updateOne = originalUpdateOne;
     User.findOne = originalUserFindOne;
     webPush.sendPushToUsers = originalSendPushToUsers;
   }
@@ -641,6 +856,7 @@ test('sending a chat message keeps only the latest ten messages', async () => {
 test('starting a chat includes a bounded message preview in the recipient device push', async () => {
   const originals = {
     findOneAndUpdate: Conversation.findOneAndUpdate,
+    updateOne: Conversation.updateOne,
     userFindOne: User.findOne,
     sendPushToUsers: webPush.sendPushToUsers,
   };
@@ -655,9 +871,10 @@ test('starting a chat includes a bounded message preview in the recipient device
     }
     return {
       _id: conversationId,
-      messages: [{ ...update.$push.messages.$each[0], _id: messageId }],
+      messages: update.$push.messages.$each,
     };
   };
+  Conversation.updateOne = async () => ({ matchedCount: 1 });
   User.findOne = () => ({
     select: async () => ({ _id: recipientId, isActive: true, role: 'owner' }),
   });
@@ -692,6 +909,7 @@ test('starting a chat includes a bounded message preview in the recipient device
     assert.doesNotMatch(longPreview, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
   } finally {
     Conversation.findOneAndUpdate = originals.findOneAndUpdate;
+    Conversation.updateOne = originals.updateOne;
     User.findOne = originals.userFindOne;
     webPush.sendPushToUsers = originals.sendPushToUsers;
   }
@@ -701,6 +919,7 @@ test('retrying a queued message returns the existing message instead of appendin
   const originals = {
     findOne: Conversation.findOne,
     findOneAndUpdate: Conversation.findOneAndUpdate,
+    updateOne: Conversation.updateOne,
     userFindById: User.findById,
     sendPushToUsers: webPush.sendPushToUsers,
   };
@@ -727,6 +946,7 @@ test('retrying a queued message returns the existing message instead of appendin
     updateCount += 1;
     return null;
   };
+  Conversation.updateOne = async () => ({ matchedCount: 1 });
   User.findById = () => ({
     select: async () => ({ _id: recipientId, isActive: true, role: 'owner' }),
   });
@@ -750,6 +970,7 @@ test('retrying a queued message returns the existing message instead of appendin
   } finally {
     Conversation.findOne = originals.findOne;
     Conversation.findOneAndUpdate = originals.findOneAndUpdate;
+    Conversation.updateOne = originals.updateOne;
     User.findById = originals.userFindById;
     webPush.sendPushToUsers = originals.sendPushToUsers;
   }
@@ -781,18 +1002,9 @@ test('reply messages store a snapshot and reference only a message in the same c
   });
   Conversation.findOneAndUpdate = async (_filter, changes) => {
     update = changes;
-    return {
-      messages: [{
-        _id: sentMessageId,
-        senderId,
-        recipientId,
-        text: 'Reply message',
-        replyTo: changes.$push.messages.$each[0].replyTo,
-        createdAt: new Date(),
-        readAt: null,
-      }],
-    };
+    return { messages: changes.$push.messages.$each };
   };
+  Conversation.updateOne = async () => ({ matchedCount: 1 });
   User.findById = () => ({
     select: async () => ({ _id: recipientId, isActive: true, role: 'owner' }),
   });
@@ -823,6 +1035,7 @@ test('reply messages store a snapshot and reference only a message in the same c
   } finally {
     Conversation.findOne = originals.findOne;
     Conversation.findOneAndUpdate = originals.findOneAndUpdate;
+    Conversation.updateOne = originals.updateOne;
     User.findById = originals.userFindById;
   }
 });

@@ -7,6 +7,8 @@ const {
   getUnreadMessages,
   getConversation,
   sendConversationMessage,
+  editConversationMessage,
+  setConversationMessagePin,
   deleteConversationMessage,
   listRecipients,
 } = require('../controllers/messageController');
@@ -33,6 +35,8 @@ router.get('/', getInbox);
 router.post('/admin', requireRole('user', 'owner'), messageLimiter, startAdminConversation);
 router.post('/start', messageLimiter, startConversation);
 router.get('/:id', getConversation);
+router.patch('/:id/:messageId', messageLimiter, editConversationMessage);
+router.patch('/:id/:messageId/pin', messageLimiter, setConversationMessagePin);
 router.delete('/:id/:messageId', messageLimiter, deleteConversationMessage);
 router.post('/:id', messageLimiter, sendConversationMessage);
 
