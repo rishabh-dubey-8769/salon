@@ -1,0 +1,12 @@
+name = "salonflow-api-test"
+main = "worker.mjs"
+compatibility_date = "2026-11-29"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[vars]
+NODE_ENV = "production"
+TRUST_PROXY = "1"
+
+[triggers]
+crons = ["* * * * *"]

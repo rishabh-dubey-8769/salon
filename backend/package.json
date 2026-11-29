@@ -7,6 +7,9 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
+    "dev:worker": "wrangler dev",
+    "deploy:worker:test": "wrangler deploy",
+    "dry-run:worker": "wrangler deploy --dry-run",
     "create-admin": "node scripts/createAdmin.js",
     "test": "node --test"
   },
@@ -24,5 +27,8 @@
     "razorpay": "^2.9.6",
     "twilio": "^5.4.0",
     "web-push": "^4.0.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.169.0"
   }
 }
