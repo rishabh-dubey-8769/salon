@@ -119,4 +119,4 @@ notificationSchema.post('updateOne', function sendUpdatedDeviceNotification(resu
   }]);
 });
 
-module.exports = mongoose.models.Notification || mongoose.model('Notification', notificationSchema);
+module.exports = mongoose.models?.Notification || mongoose.model('Notification', notificationSchema);

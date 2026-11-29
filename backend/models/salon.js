@@ -50,4 +50,4 @@ salonSchema.set('toJSON', {
   },
 });
 
-module.exports = mongoose.models.Salon || mongoose.model('Salon', salonSchema);
+module.exports = mongoose.models?.Salon || mongoose.model('Salon', salonSchema);

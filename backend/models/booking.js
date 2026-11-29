@@ -92,4 +92,4 @@ bookingSchema.set('toJSON', {
   },
 });
 
-module.exports = mongoose.models.Booking || mongoose.model('Booking', bookingSchema);
+module.exports = mongoose.models?.Booking || mongoose.model('Booking', bookingSchema);

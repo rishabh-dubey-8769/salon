@@ -15,7 +15,7 @@ const {
 } = require('../controllers/bookingController');
 const { protect, requireRole } = require('../middleware/authMiddleware');
 const { messageBookingCustomer } = require('../controllers/messageController');
-const rateLimit = require('express-rate-limit');
+const rateLimit = require('../utils/rateLimit');
 const { buildReport, asCsv } = require('../utils/report');
 
 const router = express.Router();

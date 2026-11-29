@@ -13,4 +13,4 @@ const pushSubscriptionSchema = new mongoose.Schema(
   { timestamps: true, versionKey: false }
 );
 
-module.exports = mongoose.models.PushSubscription || mongoose.model('PushSubscription', pushSubscriptionSchema);
+module.exports = mongoose.models?.PushSubscription || mongoose.model('PushSubscription', pushSubscriptionSchema);

@@ -16,4 +16,4 @@ const otpSchema = new mongoose.Schema(
 
 otpSchema.index({ contact: 1, purpose: 1 }, { unique: true });
 
-module.exports = mongoose.models.Otp || mongoose.model('Otp', otpSchema);
+module.exports = mongoose.models?.Otp || mongoose.model('Otp', otpSchema);

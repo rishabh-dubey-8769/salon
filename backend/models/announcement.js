@@ -24,4 +24,4 @@ announcementSchema.set('toJSON', {
   },
 });
 
-module.exports = mongoose.models.Announcement || mongoose.model('Announcement', announcementSchema);
+module.exports = mongoose.models?.Announcement || mongoose.model('Announcement', announcementSchema);

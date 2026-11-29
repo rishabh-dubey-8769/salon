@@ -46,4 +46,4 @@ const conversationSchema = new mongoose.Schema(
 
 conversationSchema.index({ participantIds: 1, lastMessageAt: -1 });
 
-module.exports = mongoose.models.Conversation || mongoose.model('Conversation', conversationSchema);
+module.exports = mongoose.models?.Conversation || mongoose.model('Conversation', conversationSchema);

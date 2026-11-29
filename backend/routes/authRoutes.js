@@ -1,5 +1,5 @@
 const express = require('express');
-const rateLimit = require('express-rate-limit');
+const rateLimit = require('../utils/rateLimit');
 const { sendOTP, verifyOTP, registerUser, loginUser, resetPassword, me, updateProfile, logout } = require('../controllers/authController');
 const { protect } = require('../middleware/authMiddleware');
 

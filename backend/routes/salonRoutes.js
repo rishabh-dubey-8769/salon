@@ -12,7 +12,7 @@ const {
 } = require('../controllers/salonController');
 const { protect, requireRole } = require('../middleware/authMiddleware');
 const { messageSalonOwner } = require('../controllers/messageController');
-const rateLimit = require('express-rate-limit');
+const rateLimit = require('../utils/rateLimit');
 
 const router = express.Router();
 const messageLimiter = rateLimit({

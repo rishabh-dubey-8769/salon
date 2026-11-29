@@ -11,4 +11,4 @@ const ratingSchema = new mongoose.Schema(
 
 ratingSchema.index({ salonId: 1, userId: 1 }, { unique: true });
 
-module.exports = mongoose.models.Rating || mongoose.model('Rating', ratingSchema);
+module.exports = mongoose.models?.Rating || mongoose.model('Rating', ratingSchema);
