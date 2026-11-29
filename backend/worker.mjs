@@ -51,7 +51,7 @@ const runScheduledJobs = async () => {
 };
 
 export default {
-  async fetch(request) {
+  async fetch(request, env, context) {
     try {
       await initialize();
     } catch (error) {
@@ -61,7 +61,7 @@ export default {
         { status: 503 }
       );
     }
-    return handleRequest(request);
+    return handleRequest.fetch(request, env, context);
   },
 
   scheduled(controller, env, context) {
