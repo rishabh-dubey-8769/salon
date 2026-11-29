@@ -69,13 +69,14 @@ test('message pinning persists shared pin metadata and requires conversation mem
   };
   let updateArguments;
   let updateCount = 0;
+  let modifiedCount = 1;
   Conversation.findOne = async (filter) => (
     filter.participantIds.equals(participantId) ? conversation : null
   );
   Conversation.updateOne = async (...args) => {
     updateCount += 1;
     updateArguments = args;
-    return { matchedCount: 1 };
+    return { matchedCount: 1, modifiedCount };
   };
   User.findById = () => ({ select: async () => ({ role: 'owner' }) });
 
@@ -144,6 +145,17 @@ test('message pinning persists shared pin metadata and requires conversation mem
     }, outsiderResponse, (error) => { throw error; });
     assert.equal(outsiderResponse.statusCode, 404);
     assert.equal(updateCount, 6);
+
+    modifiedCount = 0;
+    const unchangedResponse = createResponse();
+    await setConversationMessagePin({
+      params: { id: conversationId.toString(), messageId: messageId.toString() },
+      body: { pinned: true },
+      user: { _id: participantId, role: 'user', isActive: true },
+    }, unchangedResponse, (error) => { throw error; });
+    assert.equal(unchangedResponse.statusCode, 409);
+    assert.equal(unchangedResponse.body.success, false);
+    assert.match(unchangedResponse.body.message, /could not be updated/i);
   } finally {
     Conversation.findOne = originals.findOne;
     Conversation.updateOne = originals.updateOne;

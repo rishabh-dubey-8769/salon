@@ -995,6 +995,9 @@ const setConversationMessagePin = async (req, res, next) => {
     if (!result.matchedCount) {
       return res.status(404).json({ success: false, message: 'Message not found.' });
     }
+    if (!result.modifiedCount) {
+      return res.status(409).json({ success: false, message: 'The message pin could not be updated. Refresh the conversation and try again.' });
+    }
     return res.json({
       success: true,
       pinnedMessage: {
