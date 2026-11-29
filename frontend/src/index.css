@@ -2355,7 +2355,12 @@ html:not([data-theme="night"]) .topbar .nav > button.profile-avatar.is-active:no
 .messages-close-chat { width: 30px; height: 30px; flex: none; display: grid; place-items: center; padding: 0; border: 1px solid #eee4e8; border-radius: 50%; color: #76546a; background: #fff; }
 .messages-close-chat svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2; }
 .messages-chat-history-wrap { grid-row: 4; position: relative; min-height: 0; overflow: hidden; margin-right: -14px; margin-left: -14px; }
-.messages-chat-history { width: 100%; height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 10px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: 17px 12px; }
+.messages-chat-history { position: relative; width: 100%; height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 10px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: 17px 12px; }
+.chat-message.is-reference-highlight::after { position: fixed; z-index: 4; top: var(--highlight-top); left: var(--highlight-left); width: var(--highlight-width); height: var(--highlight-height); background: #22c55e; opacity: 0; pointer-events: none; content: ""; animation: chat-row-highlight 1s linear forwards; }
+@keyframes chat-row-highlight {
+  0%, 50%, 100% { opacity: 0; }
+  10%, 40%, 60%, 90% { opacity: .48; }
+}
 .messages-scroll-to-latest { position: absolute; z-index: 2; right: 12px; bottom: 12px; width: 38px; height: 38px; display: grid; place-items: center; padding: 0; border: 1px solid #dcece3; border-radius: 50%; color: #176b4a; background: #f0f8f2; box-shadow: 0 3px 12px rgba(37, 70, 53, .2); }
 .messages-scroll-to-latest:hover { background: #e4f3e8; }
 .messages-scroll-to-latest svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2.2; }
@@ -2437,10 +2442,9 @@ html:not([data-theme="night"]) .topbar .nav > button.profile-avatar.is-active:no
 .chat-pin-duration-dialog > p { margin: 0 0 17px; color: var(--muted); font-size: .82rem; }
 .chat-pin-duration-options { display: grid; gap: 7px; margin: 0; padding: 0; border: 0; }
 .chat-pin-duration-options legend { margin-bottom: 7px; color: var(--ink); font-size: .76rem; font-weight: 750; }
-.chat-pin-duration-options label { min-height: 42px; display: flex; align-items: center; gap: 10px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink); background: var(--paper); cursor: pointer; }
-.chat-pin-duration-options label:has(input:checked) { border-color: #b46a9a; background: #fbf3f8; }
-.chat-pin-duration-options input { width: 16px; height: 16px; margin: 0; accent-color: #a95086; }
-.chat-pin-duration-options span { font-size: .8rem; }
+.chat-pin-duration-choice { min-height: 42px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink); background: var(--paper); font: inherit; font-size: .8rem; text-align: left; cursor: pointer; }
+.chat-pin-duration-choice:hover:not(:disabled), .chat-pin-duration-choice:focus-visible { border-color: #b46a9a; background: #fbf3f8; }
+.chat-pin-duration-choice:disabled { cursor: wait; opacity: .6; }
 .chat-pin-duration-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 18px; }
 .chat-pin-duration-actions button { min-height: 38px; }
 .chat-message-info-dialog h2 { margin: 0 0 15px; font-size: 1.35rem; }
@@ -2486,12 +2490,6 @@ html:not([data-theme="night"]) .topbar .nav > button.profile-avatar.is-active:no
 .chat-message.sent .chat-message-quote strong { color: #9c426c; }
 .chat-message-footer { display: flex; align-items: center; gap: 5px; }
 .chat-message.sent .chat-message-footer { justify-content: flex-end; }
-.chat-message.is-reference-highlight { animation: chat-reference-highlight 1.8s ease-out; }
-@keyframes chat-reference-highlight {
-  0%, 45% { filter: drop-shadow(0 0 0 rgba(207, 89, 139, 0)); }
-  15%, 60% { filter: drop-shadow(0 0 10px rgba(207, 89, 139, .62)); }
-  100% { filter: drop-shadow(0 0 0 rgba(207, 89, 139, 0)); }
-}
 .messages-first-note { margin: auto; text-align: center; }
 .messages-chat-compose { grid-row: 5; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 9px; padding-top: 11px; border-top: 1px solid var(--line); }
 .messages-reply-preview {
@@ -3211,8 +3209,9 @@ html[data-theme="night"] main .chat-message-info-list dd { color: #f0e9f2; }
 html[data-theme="night"] main .chat-message-info-close { color: #f0e9f2; border-color: #59455d; background: #302638; }
 html[data-theme="night"] main .chat-pin-duration-dialog > p { color: #c4b8ca; }
 html[data-theme="night"] main .chat-pin-duration-options legend { color: #f0e9f2; }
-html[data-theme="night"] main .chat-pin-duration-options label { border-color: #514659; color: #f0e9f2; background: #302638; }
-html[data-theme="night"] main .chat-pin-duration-options label:has(input:checked) { border-color: #b46a9a; background: #493847; }
+html[data-theme="night"] main .chat-pin-duration-choice { border-color: #514659; color: #f0e9f2; background: #302638; }
+html[data-theme="night"] main .chat-pin-duration-choice:hover:not(:disabled),
+html[data-theme="night"] main .chat-pin-duration-choice:focus-visible { border-color: #b46a9a; background: #493847; }
 html[data-theme="night"] main .chat-message-edit-form { border-color: #745a70; background: #302836; }
 html[data-theme="night"] main .chat-message-edit-form textarea { color: #f0e9f2; border-color: #514659; background: #19161e; }
 html[data-theme="night"] main .chat-message-edit-form button { color: #eadcf0; border-color: #59455d; background: #403345; }

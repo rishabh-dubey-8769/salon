@@ -3472,7 +3472,6 @@ function MessagesPage({
   const [messageInfoId, setMessageInfoId] = useState('');
   const [pinningMessageId, setPinningMessageId] = useState('');
   const [pinDurationMessage, setPinDurationMessage] = useState(null);
-  const [pinDurationChoice, setPinDurationChoice] = useState('24h');
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedMessageIds, setSelectedMessageIds] = useState([]);
   const [messageActionNotice, setMessageActionNotice] = useState('');
@@ -3504,6 +3503,8 @@ function MessagesPage({
   const chatHistoryRef = useRef(null);
   const messageMenuRef = useRef(null);
   const messageElementsRef = useRef(new Map());
+  const messageHighlightRef = useRef(null);
+  const messageHighlightTimerRef = useRef(0);
   const swipeStartRef = useRef(null);
   const pendingJumpMessageIdRef = useRef('');
   const chatIsNearBottomRef = useRef(true);
@@ -3758,7 +3759,6 @@ function MessagesPage({
       return;
     }
     setError('');
-    setPinDurationChoice('24h');
     setPinDurationMessage(currentMessage);
   };
 
@@ -3975,11 +3975,33 @@ function MessagesPage({
 
   const scrollToMessage = (messageId) => {
     const target = messageElementsRef.current.get(messageId);
-    if (!target || !chatHistoryRef.current?.contains(target)) return;
-    target.classList.remove('is-reference-highlight');
-    window.requestAnimationFrame(() => target.classList.add('is-reference-highlight'));
-    window.setTimeout(() => target.classList.remove('is-reference-highlight'), 1800);
+    const history = chatHistoryRef.current;
+    if (!target || !history?.contains(target)) return;
+    if (messageHighlightTimerRef.current) window.clearTimeout(messageHighlightTimerRef.current);
+    messageHighlightRef.current?.classList.remove('is-reference-highlight');
+    messageHighlightRef.current = target;
     target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    messageHighlightTimerRef.current = window.setTimeout(() => {
+      if (!target.isConnected || !history.contains(target)) {
+        messageHighlightRef.current = null;
+        messageHighlightTimerRef.current = 0;
+        return;
+      }
+      const targetBounds = target.getBoundingClientRect();
+      const historyBounds = history.getBoundingClientRect();
+      target.style.setProperty('--highlight-top', `${targetBounds.top}px`);
+      target.style.setProperty('--highlight-left', `${historyBounds.left}px`);
+      target.style.setProperty('--highlight-width', `${historyBounds.width}px`);
+      target.style.setProperty('--highlight-height', `${targetBounds.height}px`);
+      target.classList.remove('is-reference-highlight');
+      void target.offsetWidth;
+      target.classList.add('is-reference-highlight');
+      messageHighlightTimerRef.current = window.setTimeout(() => {
+        target.classList.remove('is-reference-highlight');
+        if (messageHighlightRef.current === target) messageHighlightRef.current = null;
+        messageHighlightTimerRef.current = 0;
+      }, 1050);
+    }, 450);
   };
 
   const updateChatScrollPosition = () => {
@@ -4906,30 +4928,21 @@ function MessagesPage({
               <h2 id="chat-pin-duration-title">Pin message</h2>
               <p>Choose how long this message stays pinned.</p>
               <fieldset className="chat-pin-duration-options">
-                <legend>Pin for</legend>
-                {MESSAGE_PIN_DURATION_CHOICES.map((choice) => <label key={choice.value}>
-                  <input
-                    type="radio"
-                    name="chat-pin-duration"
-                    value={choice.value}
-                    checked={pinDurationChoice === choice.value}
-                    onChange={() => setPinDurationChoice(choice.value)}
-                  />
-                  <span>{choice.label}</span>
-                </label>)}
-              </fieldset>
-              <div className="chat-pin-duration-actions">
-                <button type="button" className="button button-soft" onClick={() => setPinDurationMessage(null)}>Cancel</button>
-                <button
+                <legend>Choose a duration to pin</legend>
+                {MESSAGE_PIN_DURATION_CHOICES.map((choice) => <button
+                  key={choice.value}
                   type="button"
-                  className="button button-primary"
+                  className="chat-pin-duration-choice"
                   disabled={Boolean(pinningMessageId)}
                   onClick={() => {
                     const message = pinDurationMessage;
                     setPinDurationMessage(null);
-                    if (message) setMessagePin(message, true, pinDurationChoice);
+                    if (message) setMessagePin(message, true, choice.value);
                   }}
-                >Pin message</button>
+                >{choice.label}</button>)}
+              </fieldset>
+              <div className="chat-pin-duration-actions">
+                <button type="button" className="button button-soft" onClick={() => setPinDurationMessage(null)}>Cancel</button>
               </div>
             </section>
           </div>}
