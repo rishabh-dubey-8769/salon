@@ -350,12 +350,17 @@ function PhoneIcon({ className = '' }) {
 }
 
 function MessagesNavIcon({ className = '', active = false }) {
+  const gradientId = `messages-gradient-${useId().replaceAll(':', '')}`;
   return (
     <svg className={`${className} messages-nav-icon${active ? ' is-active' : ''}`} viewBox="0 0 24 24" aria-hidden="true">
-      <path className="messages-icon-bubble" d="M12 3.5c-5.3 0-9.5 3.3-9.5 7.5 0 2.5 1.6 4.7 4.2 6.1L4 21l6.5-2.4c.5.1 1 .2 1.5.2 5.3 0 9.5-3.3 9.5-7.5S17.3 3.5 12 3.5Z" />
-      <circle className="messages-icon-dot" cx="6" cy="12" r="2.6" />
-      <circle className="messages-icon-dot" cx="12" cy="12" r="2.6" />
-      <circle className="messages-icon-dot" cx="18" cy="12" r="2.6" />
+      <defs>
+        <linearGradient id={gradientId} x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+          <stop className="messages-gradient-start" offset="0" />
+          <stop className="messages-gradient-end" offset="1" />
+        </linearGradient>
+      </defs>
+      <path className="messages-icon-panel" fill={`url(#${gradientId})`} d="M6 2.6h12a3.4 3.4 0 0 1 3.4 3.4v7.1a3.4 3.4 0 0 1-3.4 3.4h-1.5L7.5 23 9 16.5H6a3.4 3.4 0 0 1-3.4-3.4V6A3.4 3.4 0 0 1 6 2.6Z" />
+      <path className="messages-icon-text" d="M7.1 8.7h9.8M7.1 12.5h6.5" />
     </svg>
   );
 }
