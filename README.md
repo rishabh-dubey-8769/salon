@@ -106,3 +106,5 @@ Standard bookings are ordered FIFO by their database-assigned salon sequence. Ex
 Run backend tests with `cd backend; npm test` and create the frontend production bundle with `cd frontend; npm run build`.
 
 The API persists user, salon, OTP, and booking state in MongoDB. The built-in IP rate limiter is process-local; use a shared Redis-backed store before horizontally scaling the API. Configure backups, monitoring, payment reconciliation, privacy/retention policies, and production abuse controls before a public launch.
+
+<!-- jkgjkgjg -->
