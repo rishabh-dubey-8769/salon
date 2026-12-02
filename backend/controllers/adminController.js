@@ -200,7 +200,7 @@ const getCustomers = async (req, res, next) => {
         );
       }
     }
-    if (req.query.active === 'true') query.isActive = true;
+    if (req.query.active === 'true') query.isActive = { $ne: false };
     if (req.query.active === 'false') query.isActive = false;
     const [customers, total] = await Promise.all([
       User.find(query)
@@ -215,6 +215,7 @@ const getCustomers = async (req, res, next) => {
       success: true,
       customers: customers.map(({ _id, deletedAccountSnapshot, ...customer }) => ({
         ...customer,
+        isActive: customer.isActive !== false,
         ...(customer.isDeleted && deletedAccountSnapshot ? {
           name: deletedAccountSnapshot.name,
           email: deletedAccountSnapshot.email || '',
@@ -311,17 +312,29 @@ const updateCustomer = async (req, res, next) => {
       customer.isActive = isActive;
     }
     await customer.save();
+    let notificationWarning = false;
     if (wasActive && customer.isActive === false) {
-      await Notification.create({
-        userId: customer._id,
-        type: 'account_blocked',
-        title: 'Account access restricted',
-        message: 'Your account was blocked by an administrator. Message them for help.',
-        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-      });
-      await pruneNotificationHistoryForRole(customer);
+      try {
+        await Notification.create({
+          userId: customer._id,
+          type: 'account_blocked',
+          title: 'Account access restricted',
+          message: 'Your account was blocked by an administrator. Message them for help.',
+          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        });
+        await pruneNotificationHistoryForRole(customer);
+      } catch (error) {
+        notificationWarning = true;
+        console.error('Customer account was blocked, but the notification could not be completed:', customer._id, error);
+      }
     }
-    return res.json({ success: true, message: 'Customer details updated.', customer: customer.toObject() });
+    return res.json({
+      success: true,
+      message: notificationWarning
+        ? 'Customer details updated, but the account-block notification could not be completed.'
+        : 'Customer details updated.',
+      customer: customer.toObject(),
+    });
   } catch (error) {
     return next(error);
   }
@@ -442,7 +455,7 @@ const getManagedSalons = async (req, res, next) => {
     if (req.query.open === 'false') query.isOpen = false;
     const [salons, total] = await Promise.all([
       Salon.find(query)
-        .populate('ownerId', 'name email uid phone createdAt updatedAt isActive isDeleted deletedAt +deletedAccountSnapshot')
+        .populate('ownerId', 'name email uid phone contactPhone createdAt updatedAt isActive isDeleted deletedAt +deletedAccountSnapshot')
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)

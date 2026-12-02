@@ -116,3 +116,46 @@ test('global and newly applied salon blocks notify the affected customer', async
     Notification.find = originals.notificationFind;
   }
 });
+
+test('a notification failure does not turn a successfully saved account block into an API failure', async () => {
+  const originals = {
+    userFindById: User.findById,
+    notificationCreate: Notification.create,
+    consoleError: console.error,
+  };
+  const userId = new mongoose.Types.ObjectId();
+  const customer = {
+    _id: userId,
+    role: 'user',
+    isActive: true,
+    async save() {},
+    toObject() {
+      return { id: this._id.toString(), isActive: this.isActive };
+    },
+  };
+  const errors = [];
+  User.findById = async () => customer;
+  Notification.create = async () => { throw new Error('notification storage unavailable'); };
+  console.error = (...args) => errors.push(args);
+
+  try {
+    const response = createResponse();
+    let forwardedError;
+    await updateCustomer({
+      params: { id: userId.toString() },
+      user: { id: new mongoose.Types.ObjectId().toString() },
+      body: { isActive: false },
+    }, response, (error) => { forwardedError = error; });
+
+    assert.equal(forwardedError, undefined);
+    assert.equal(response.statusCode, 200);
+    assert.equal(customer.isActive, false);
+    assert.equal(response.body.customer.isActive, false);
+    assert.match(response.body.message, /notification could not be completed/i);
+    assert.equal(errors.length, 1);
+  } finally {
+    User.findById = originals.userFindById;
+    Notification.create = originals.notificationCreate;
+    console.error = originals.consoleError;
+  }
+});
