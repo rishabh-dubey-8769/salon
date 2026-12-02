@@ -1,0 +1,53 @@
+<!-- 
+
+ Terminal-1:
+  cd backend
+  npm run start
+
+ Terminal-2:
+  cd frontend
+  npm run dev
+
+ Terminal-3:
+  cd backend
+  npx web-push generate-vapid-keys
+
+  O/P-Terminal-3: (add these keys in .env file of backend)
+  PUSH_VAPID_PUBLIC_KEY=BJ0g8kxxxxxxxxxxx1r3x5y6z7xxxxxxxxxxxxxxxxxxx
+  PUSH_VAPID_PRIVATE_KEY=8k1r3xxxxxxxxxxxx5y6z7BJ0gxxxxxxxxxxxxxxxxxx
+  PUSH_VAPID_SUBJECT=mailto:rishabhdubey192005@gmail.com
+
+
+Always keep these above things in the index.html file for reference.Never delete it.
+
+-->
+
+
+
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#fbf8f4" />
+    <meta name="application-name" content="SalonFlow" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="SalonFlow" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icons/salonflow-logo.svg" type="image/svg+xml" sizes="any" />
+    <link rel="icon" href="/icons/salonflow-logo-32.png" type="image/png" sizes="32x32" />
+    <link rel="apple-touch-icon" href="/icons/salonflow-logo-192.png" />
+    <title>ApnaSalon</title>
+    <meta
+      name="description"
+      content="Find nearby salons, compare wait times, and reserve your place in the queue."
+    />
+    <script type="module" crossorigin src="/assets/index-skelMt-e.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-8mtRoYH8.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

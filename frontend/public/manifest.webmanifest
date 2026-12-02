@@ -12,6 +12,13 @@
   "theme_color": "#d94d6b",
   "categories": ["lifestyle", "shopping"],
   "prefer_related_applications": false,
+  "related_applications": [
+    {
+      "platform": "webapp",
+      "url": "/manifest.webmanifest",
+      "id": "https://booksalon.onrender.com/"
+    }
+  ],
   "icons": [
     {
       "src": "/icons/salonflow-logo-192.png",

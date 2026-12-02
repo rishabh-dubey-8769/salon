@@ -3224,6 +3224,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                       <strong>{record.name}</strong>
                       {customerCallHref && <a className="admin-call-button" href={customerCallHref} aria-label={`Call ${record.name || 'customer'}`} title={`Call ${record.name || 'customer'}`}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 3.5h3l2 5-2 1.5a15 15 0 0 0 6.5 6.5l1.5-2 5 2v3a1 1 0 0 1-1 1A17 17 0 0 1 3.5 4.5a1 1 0 0 1 1-1Z" /></svg></a>}
                     </div>
+                    <div className="admin-record-badges admin-customer-badges"><span className="status-pill">Customer</span>{record.isDeleted ? <DeletedRecordMarker label="Customer account deleted" /> : <span className={`status-pill ${customerIsActive ? 'status-waiting' : 'status-cancelled'}`}>{customerIsActive ? 'Active' : 'Blocked'}</span>}</div>
                     <div className="admin-customer-details">
                       <div className="admin-customer-detail"><strong>UID</strong><span>{record.uid || 'Pending assignment'}</span></div>
                       <div className="admin-customer-detail"><strong>Email</strong><span>{record.email || 'Not added'}</span></div>
@@ -3233,7 +3234,6 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                       <div className="admin-customer-detail"><strong>Last updated</strong><span>{record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'Unknown'}</span></div>
                     </div>
                   </div>
-                  <div className="admin-record-badges"><span className="status-pill">Customer</span>{record.isDeleted ? <DeletedRecordMarker label="Customer account deleted" /> : <span className={`status-pill ${customerIsActive ? 'status-waiting' : 'status-cancelled'}`}>{customerIsActive ? 'Active' : 'Blocked'}</span>}</div>
                 </div>
                 {!record.isDeleted && isEditing && (
                   <form className="admin-record-editor" onSubmit={submitEdit}>
@@ -5598,7 +5598,7 @@ function NotificationsPage({
 
   useEffect(() => {
     if (!highlightedNotificationId) return undefined;
-    const timer = window.setTimeout(() => setHighlightedNotificationId(''), 2500);
+    const timer = window.setTimeout(() => setHighlightedNotificationId(''), 1050);
     return () => window.clearTimeout(timer);
   }, [highlightedNotificationId]);
 
@@ -5729,9 +5729,6 @@ function NotificationsPage({
             <div className="notification-title-row">
               <h2>{notificationTitle}</h2>
               <div className="notification-title-actions">
-                {isAdmin && ['booking_created', 'upi_reference_submitted'].includes(notification.type) && notification.bookingId && <button className="notification-open-booking" type="button" onClick={() => openBookingNotification(notification)} disabled={!isOnline} aria-label="Open booking in admin management" title="Open booking">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg>
-                </button>}
                 {isAdmin && <button
                   className={`notification-star-button ${notification.starredAt ? 'is-starred' : ''}`}
                   type="button"
@@ -5741,6 +5738,9 @@ function NotificationsPage({
                   title={notification.starredAt ? 'Unstar notification' : 'Star notification'}
                   onClick={() => toggleStar(notification)}
                 >{notification.starredAt ? '★' : '☆'}</button>}
+                {isAdmin && ['booking_created', 'upi_reference_submitted'].includes(notification.type) && notification.bookingId && <button className="notification-open-booking" type="button" onClick={() => openBookingNotification(notification)} disabled={!isOnline} aria-label="Open booking in admin management" title="Open booking">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg>
+                </button>}
               </div>
             </div>
             <p>{getNotificationPanelMessage(notification, isAdmin)}</p>
@@ -6206,63 +6206,152 @@ function OwnerCalendarDialog({ salonId, salonName, onClose }) {
   );
 }
 
+const isRunningAsInstalledApp = () => (
+  window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true
+);
+
+const isInstalledAppOnDevice = async () => {
+  if (isRunningAsInstalledApp()) return true;
+  if (typeof navigator.getInstalledRelatedApps !== 'function') return false;
+
+  try {
+    const relatedApps = await navigator.getInstalledRelatedApps();
+    const manifestUrl = new URL('/manifest.webmanifest', window.location.origin);
+    return relatedApps.some((app) => {
+      if (app.platform !== 'webapp' || !app.url) return false;
+      const appManifestUrl = new URL(app.url, window.location.href);
+      return appManifestUrl.origin === manifestUrl.origin &&
+        appManifestUrl.pathname === manifestUrl.pathname;
+    });
+  } catch (error) {
+    console.error('Could not check whether SalonFlow is installed on this device.', error);
+    return false;
+  }
+};
+
 function InstallAppButton() {
   const [installPrompt, setInstallPrompt] = useState(null);
-  const [installed, setInstalled] = useState(() => (
-    window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true
-  ));
+  const [installed, setInstalled] = useState(isRunningAsInstalledApp);
   const [message, setMessage] = useState('');
+  const messageTimeoutRef = useRef(null);
 
   useEffect(() => {
+    let active = true;
+    let detectionRequest = 0;
+    const displayMode = window.matchMedia('(display-mode: standalone)');
+    const refreshInstalledState = async () => {
+      const request = ++detectionRequest;
+      const detectedInstalled = await isInstalledAppOnDevice();
+      if (active && request === detectionRequest) setInstalled(detectedInstalled);
+    };
     const captureInstallPrompt = (event) => {
       event.preventDefault();
       setInstallPrompt(event);
+      setInstalled(false);
     };
     const markInstalled = () => {
+      detectionRequest += 1;
       setInstalled(true);
       setInstallPrompt(null);
-      setMessage('SalonFlow is installed on this device.');
+      window.clearTimeout(messageTimeoutRef.current);
+      messageTimeoutRef.current = null;
+      setMessage('');
+    };
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') refreshInstalledState();
     };
 
     window.addEventListener('beforeinstallprompt', captureInstallPrompt);
     window.addEventListener('appinstalled', markInstalled);
+    window.addEventListener('focus', refreshInstalledState);
+    window.addEventListener('pageshow', refreshInstalledState);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    if (displayMode.addEventListener) {
+      displayMode.addEventListener('change', refreshInstalledState);
+    } else {
+      displayMode.addListener(refreshInstalledState);
+    }
+    const statusRefreshTimer = typeof navigator.getInstalledRelatedApps === 'function'
+      ? window.setInterval(refreshWhenVisible, 30_000)
+      : 0;
+    refreshInstalledState();
     return () => {
+      active = false;
+      detectionRequest += 1;
+      window.clearTimeout(messageTimeoutRef.current);
+      if (statusRefreshTimer) window.clearInterval(statusRefreshTimer);
       window.removeEventListener('beforeinstallprompt', captureInstallPrompt);
       window.removeEventListener('appinstalled', markInstalled);
+      window.removeEventListener('focus', refreshInstalledState);
+      window.removeEventListener('pageshow', refreshInstalledState);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      if (displayMode.removeEventListener) {
+        displayMode.removeEventListener('change', refreshInstalledState);
+      } else {
+        displayMode.removeListener(refreshInstalledState);
+      }
     };
   }, []);
 
+  const clearMessage = () => {
+    window.clearTimeout(messageTimeoutRef.current);
+    messageTimeoutRef.current = null;
+    setMessage('');
+  };
+
+  const showMessage = (nextMessage) => {
+    window.clearTimeout(messageTimeoutRef.current);
+    setMessage(nextMessage);
+    messageTimeoutRef.current = window.setTimeout(() => {
+      messageTimeoutRef.current = null;
+      setMessage('');
+    }, 6000);
+  };
+
+  const openApp = () => {
+    clearMessage();
+    window.location.assign('/#home');
+  };
+
   const installApp = async () => {
     if (installed) {
-      setMessage('SalonFlow is already installed. Open it from your home screen.');
+      openApp();
       return;
     }
 
     if (!installPrompt) {
-      setMessage('To install, open your browser menu and choose “Install app” or “Add to Home Screen”.');
+      if (await isInstalledAppOnDevice()) {
+        setInstalled(true);
+        openApp();
+        return;
+      }
+
+      showMessage('Open app on your device.');
       return;
     }
 
     const prompt = installPrompt;
     setInstallPrompt(null);
-    setMessage('');
+    clearMessage();
     try {
       await prompt.prompt();
       const { outcome } = await prompt.userChoice;
-      setMessage(outcome === 'accepted'
+      showMessage(outcome === 'accepted'
         ? 'Follow the browser prompt to finish installing SalonFlow.'
         : 'Installation was cancelled. You can try again from your browser menu.');
     } catch (error) {
       console.error('Could not start the SalonFlow installation prompt.', error);
-      setMessage('Your browser could not start installation. Try its “Install app” menu option.');
+      showMessage('Open app on your device.');
     }
   };
 
   return (
     <div className="footer-install-control">
-      <button className="footer-install-button" type="button" onClick={installApp}>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.75h10A1.75 1.75 0 0 1 18.75 5.5v13A1.75 1.75 0 0 1 17 20.25H7a1.75 1.75 0 0 1-1.75-1.75v-13A1.75 1.75 0 0 1 7 3.75Z" /><path d="M12 7.5v7m-3-3 3 3 3-3M10 17.5h4" /></svg>
-        <span>Install app</span>
+      <button className={`footer-install-button ${installed ? 'is-installed' : ''}`} type="button" onClick={installed ? openApp : installApp} aria-label={installed ? 'Open SalonFlow app' : 'Install SalonFlow app'}>
+        {installed
+          ? <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8.5h14v11H5z" /><path d="M10 5h9v9m0-9-8 8" /></svg>
+          : <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.75h10A1.75 1.75 0 0 1 18.75 5.5v13A1.75 1.75 0 0 1 17 20.25H7a1.75 1.75 0 0 1-1.75-1.75v-13A1.75 1.75 0 0 1 7 3.75Z" /><path d="M12 7.5v7m-3-3 3 3 3-3M10 17.5h4" /></svg>}
+        <span>{installed ? 'Open app' : 'Install app'}</span>
       </button>
       {message && <small className="footer-install-message" role="status">{message}</small>}
     </div>
