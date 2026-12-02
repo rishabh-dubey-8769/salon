@@ -2391,7 +2391,6 @@ function SearchableSelect({
     document.addEventListener('keydown', handleKeyDown);
     window.addEventListener('resize', handleViewportChange);
     window.visualViewport?.addEventListener('resize', handleViewportChange);
-    searchInputRef.current?.focus();
     return () => {
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
