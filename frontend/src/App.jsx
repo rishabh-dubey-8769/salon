@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Children, isValidElement, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { formatSalonDistance, readStoredLocationFix, shouldAcceptLocationFix, storeLocationFix } from './location.js';
 import {
@@ -9,6 +9,7 @@ import {
   queueMessage,
   removeQueuedMessage,
 } from './offlineStorage.js';
+import { mergeAdminManagementRecords } from './adminManagement.js';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? 'https://salon-g34s.onrender.com' : '');
 const money = (value) => `₹${Number(value || 0).toLocaleString('en-IN')}`;
@@ -787,7 +788,7 @@ function SalonVisitingCardButton({ salon }) {
     <div className="salon-visiting-card-action">
       <button className="salon-visiting-card-button" type="button" onClick={download} disabled={downloading} aria-label={`Download ${salon.name} visiting card`}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0 4-4m-4 4-4-4M5 15v4h14v-4" /></svg>
-        {downloading ? 'Preparing card…' : 'Download visiting card'}
+        Card
       </button>
       {error && <span className="salon-visiting-card-error" role="alert">{error}</span>}
     </div>
@@ -999,13 +1000,11 @@ function AdminNotificationBroadcast({ userId }) {
         setFormOpen(true);
       }}>＋ Create notification</button>}
       {formOpen && <form className="admin-announcement-form" onSubmit={sendNotification}>
-        <label>Send to
-          <select value={audience} onChange={(event) => setAudience(event.target.value)}>
+        <SearchableSelect label="Send to" value={audience} onChange={(event) => setAudience(event.target.value)}>
             <option value="customers">All customers</option>
             <option value="salon_owners">All salon owners</option>
             <option value="both">Customers and salon owners</option>
-          </select>
-        </label>
+        </SearchableSelect>
         <label>Message
           <textarea value={message} onChange={(event) => setMessage(event.target.value)} maxLength={2000} rows={4} required placeholder="Write the notification message…" />
         </label>
@@ -1222,18 +1221,15 @@ function AnnouncementManager({ onChanged, userId }) {
           setFormOpen(true);
         }}>＋ Publish a general message</button>}
         {formOpen && <form className="admin-announcement-form" id="admin-announcement-form" onSubmit={saveAnnouncement}>
-          <label>Show to
-            <select value={audience} onChange={(event) => setAudience(event.target.value)}>
+          <SearchableSelect label="Show to" value={audience} onChange={(event) => setAudience(event.target.value)}>
               <option value="customers">Customers</option>
               <option value="salon_owners">Salon owners</option>
               <option value="both">Both</option>
-            </select>
-          </label>
+          </SearchableSelect>
           <label>Message
             <textarea value={message} onChange={(event) => setMessage(event.target.value)} maxLength={2000} rows={4} required placeholder="Write the general message…" />
           </label>
-          <label>Show duration
-            <select value={duration} onChange={(event) => changeDuration(event.target.value)}>
+          <SearchableSelect label="Show duration" value={duration} onChange={(event) => changeDuration(event.target.value)}>
               <option value="5m">5 minutes</option>
               <option value="10m">10 minutes</option>
               <option value="30m">30 minutes</option>
@@ -1242,8 +1238,7 @@ function AnnouncementManager({ onChanged, userId }) {
               <option value="1d">1 day</option>
               <option value="1w">1 week</option>
               <option value="custom">Choose start and end time</option>
-            </select>
-          </label>
+          </SearchableSelect>
           {duration === 'custom' ? (
             <div className="admin-announcement-datetime">
               <label>Starts at<input type="datetime-local" value={startsAt} onChange={(event) => setStartsAt(event.target.value)} required /></label>
@@ -1552,7 +1547,7 @@ function ProfilePage({ user, onUserUpdated, onBack, onSignOut, onAnnouncementCha
             <div className="profile-form-grid">
               <label>Full name<input autoComplete="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={80} required /></label>
               <label>Mobile number (optional)<input type="tel" inputMode="tel" autoComplete="tel" value={contactPhone} onChange={(event) => setContactPhone(event.target.value)} placeholder="+91 98765 43210" maxLength={24} required /><small className="profile-field-hint">Required so the salon can contact you about your booking. No OTP verification needed.</small></label>
-              <label>Gender (optional)<select value={gender} onChange={(event) => setGender(event.target.value)}><option value="">(Select)</option><option value="Male">Male</option><option value="Female">Female</option><option value="Others">Others</option></select></label>
+              <SearchableSelect label="Gender (optional)" value={gender} onChange={(event) => setGender(event.target.value)}><option value="">(Select)</option><option value="Male">Male</option><option value="Female">Female</option><option value="Others">Others</option></SearchableSelect>
               <label>Date of birth<input type="date" value={dateOfBirth} onChange={(event) => setDateOfBirth(event.target.value)} /></label>
               <label>Location / area<input value={locationLabel} onChange={(event) => setLocationLabel(event.target.value)} maxLength={160} placeholder="Your area or address" /></label>
               <CoordinateFields
@@ -1914,7 +1909,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
         <label>Booked to<input type="date" value={toDate} min={fromDate || undefined} onChange={changeFilter(setToDate)} /></label>
         <label>From time<input type="time" value={fromTime} onChange={changeFilter(setFromTime)} /></label>
         <label>To time<input type="time" value={toTime} onChange={changeFilter(setToTime)} /></label>
-        <label>Status<select value={status} onChange={changeFilter(setStatus)}><option value="">All statuses</option><option value="pending_payment">Pending payment</option><option value="waiting">Waiting</option><option value="in_service">In service</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option><option value="rejected">Rejected</option></select></label>
+        <SearchableSelect label="Status" value={status} onChange={(event) => changeFilter(setStatus)(event.target.value)}><option value="">All statuses</option><option value="pending_payment">Pending payment</option><option value="waiting">Waiting</option><option value="in_service">In service</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option><option value="rejected">Rejected</option></SearchableSelect>
         <button className="button button-soft button-small" onClick={clearFilters} disabled={!salon && !fromDate && !toDate && !fromTime && !toTime && !status}>Clear filters</button>
       </div>
 
@@ -2181,7 +2176,7 @@ function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onU
       {!loaded ? <LoadingState className="salon-profile-loading">Loading your salons…</LoadingState> : (
         <>
           <div className="salon-profile-toolbar">
-            {salons.length > 0 && !creating && <label>Salon<select value={selectedId} onChange={(event) => { setSelectedId(event.target.value); setMessage(''); setError(''); }}>{salons.map((salon) => <option key={salon.id} value={salon.id}>{salon.name}</option>)}</select></label>}
+            {salons.length > 0 && !creating && <SearchableSelect label="Salon" value={selectedId} onChange={(event) => { setSelectedId(event.target.value); setMessage(''); setError(''); }}>{salons.map((salon) => <option key={salon.id} value={salon.id}>{salon.name}</option>)}</SearchableSelect>}
             <button type="button" className="button button-soft" onClick={startCreating}>+ Add a salon</button>
           </div>
 
@@ -2317,19 +2312,66 @@ function SalonProfilePage({ user, salons, loaded, onRefresh, onSalonChanged, onU
   );
 }
 
-function SearchableAdminSelect({ label, value, options, placeholder, onChange, showLabel = true }) {
+function SearchableSelect({
+  label,
+  value,
+  options,
+  children,
+  placeholder,
+  onChange,
+  showLabel = true,
+  className = '',
+  triggerClassName = '',
+  disabled = false,
+  required = false,
+  'aria-label': ariaLabel,
+}) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
+  const [menuOffsetX, setMenuOffsetX] = useState(0);
   const containerRef = useRef(null);
+  const triggerRef = useRef(null);
   const searchInputRef = useRef(null);
+  const selectId = useId();
   const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
-  const sortedOptions = [...options].sort((left, right) => collator.compare(left.label, right.label));
+  const childOptions = Children.toArray(children)
+    .filter((child) => isValidElement(child) && child.type === 'option')
+    .map((option) => {
+      const getText = (node) => {
+        if (typeof node === 'string' || typeof node === 'number') return String(node);
+        if (Array.isArray(node)) return node.map(getText).join('');
+        if (isValidElement(node)) return getText(node.props.children);
+        return '';
+      };
+      return {
+        value: String(option.props.value ?? getText(option.props.children)),
+        label: getText(option.props.children).trim(),
+        disabled: Boolean(option.props.disabled),
+      };
+    });
+  const suppliedOptions = Array.isArray(options)
+    ? options.map((option) => ({ ...option, value: String(option.value ?? '') }))
+    : childOptions;
+  const sortedOptions = Array.isArray(options)
+    ? [...suppliedOptions].sort((left, right) => collator.compare(left.label, right.label))
+    : suppliedOptions;
   const normalizedSearch = search.trim().toLocaleLowerCase();
   const filteredOptions = sortedOptions.filter((option) =>
     option.label.toLocaleLowerCase().includes(normalizedSearch)
   );
   const optionList = useLoadMore(filteredOptions, `${open}:${normalizedSearch}`);
-  const selectedLabel = sortedOptions.find((option) => option.value === value)?.label || placeholder;
+  const selectedValue = String(value ?? '');
+  const selectedLabel = sortedOptions.find((option) => option.value === selectedValue)?.label || placeholder;
+
+  const positionMenu = useCallback(() => {
+    const bounds = containerRef.current?.getBoundingClientRect();
+    if (!bounds) return;
+    const viewportWidth = window.visualViewport?.width || document.documentElement.clientWidth || window.innerWidth;
+    const menuWidth = Math.min(Math.max(bounds.width, 260), Math.max(0, viewportWidth - 24));
+    const maxMenuLeft = Math.max(12, viewportWidth - menuWidth - 12);
+    const menuLeft = Math.max(12, Math.min(bounds.left, maxMenuLeft));
+    setMenuOffsetX(menuLeft - bounds.left);
+  }, []);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -2340,57 +2382,109 @@ function SearchableAdminSelect({ label, value, options, placeholder, onChange, s
       if (event.key === 'Escape') {
         setOpen(false);
         setSearch('');
+        window.requestAnimationFrame(() => triggerRef.current?.focus());
       }
     };
+    const handleViewportChange = () => positionMenu();
+    positionMenu();
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', handleViewportChange);
+    window.visualViewport?.addEventListener('resize', handleViewportChange);
     searchInputRef.current?.focus();
     return () => {
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', handleViewportChange);
+      window.visualViewport?.removeEventListener('resize', handleViewportChange);
     };
-  }, [open]);
+  }, [open, positionMenu]);
+
+  const openMenu = () => {
+    positionMenu();
+    setOpen(true);
+  };
 
   const selectOption = (nextValue) => {
-    onChange(nextValue);
+    onChange?.({ target: { value: nextValue } });
     setOpen(false);
     setSearch('');
+    window.requestAnimationFrame(() => triggerRef.current?.focus());
   };
 
   return (
-    <div className={`admin-search-select-field ${showLabel ? '' : 'is-compact'}`}>
-      {showLabel && <span>{label}</span>}
+    <div className={`admin-search-select-field ${showLabel ? '' : 'is-compact'} ${className}`}>
+      {showLabel && <span id={`${selectId}-label`}>{label}</span>}
       <div className="admin-search-select" ref={containerRef}>
         <button
+          ref={triggerRef}
           type="button"
-          className="admin-search-select-trigger"
+          className={`admin-search-select-trigger ${triggerClassName}`}
           role="combobox"
-          aria-label={label}
+          aria-label={ariaLabel || label}
+          aria-labelledby={showLabel ? `${selectId}-label` : undefined}
           aria-expanded={open}
-          aria-controls={`admin-options-${label.replace(/\W+/g, '-').toLowerCase()}`}
-          onClick={() => setOpen((current) => !current)}
+          aria-controls={`${selectId}-listbox`}
+          aria-required={required || undefined}
+          aria-haspopup="listbox"
+          disabled={disabled}
+          onClick={() => (open ? setOpen(false) : openMenu())}
+          onKeyDown={(event) => {
+            if (!open && ['ArrowDown', 'Enter', ' '].includes(event.key)) {
+              event.preventDefault();
+              openMenu();
+            }
+          }}
         >
-          <span>{selectedLabel}</span><span aria-hidden="true">⌄</span>
+          <span className="admin-search-select-value">{selectedLabel}</span><span aria-hidden="true">⌄</span>
         </button>
         {open && (
-          <div className="admin-search-select-menu" id={`admin-options-${label.replace(/\W+/g, '-').toLowerCase()}`}>
-            <input
-              ref={searchInputRef}
-              type="search"
-              className="admin-search-select-input"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder={`Search ${label.toLocaleLowerCase()}...`}
-              aria-label={`Search ${label.toLocaleLowerCase()}`}
-            />
-            <div className="admin-search-select-options" role="listbox" aria-label={label}>
-              {optionList.visibleItems.map((option) => (
+          <div className="admin-search-select-menu" style={{ left: `${menuOffsetX}px` }}>
+            <div className="admin-search-select-search">
+              <input
+                ref={searchInputRef}
+                type="text"
+                className="admin-search-select-input"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'ArrowDown') {
+                    event.preventDefault();
+                    containerRef.current?.querySelector('[role="option"]:not(:disabled)')?.focus();
+                  }
+                }}
+                placeholder={`Search ${label.toLocaleLowerCase()}...`}
+                aria-label={`Search ${label.toLocaleLowerCase()}`}
+              />
+              {search && (
+                <button
+                  type="button"
+                  className="admin-search-select-clear"
+                  aria-label={`Clear ${label.toLocaleLowerCase()} search`}
+                  title="Clear search"
+                  onClick={() => {
+                    setSearch('');
+                    searchInputRef.current?.focus();
+                  }}
+                >×</button>
+              )}
+            </div>
+            <div className="admin-search-select-options" id={`${selectId}-listbox`} role="listbox" aria-label={label}>
+              {optionList.visibleItems.map((option, index) => (
                 <button
                   type="button"
                   role="option"
-                  aria-selected={value === option.value}
-                  className={value === option.value ? 'is-selected' : ''}
-                  key={option.value || 'all'}
+                  aria-selected={selectedValue === option.value}
+                  className={selectedValue === option.value ? 'is-selected' : ''}
+                  disabled={option.disabled}
+                  key={`${option.value || 'empty-option'}-${index}`}
+                  onKeyDown={(event) => {
+                    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+                    event.preventDefault();
+                    const choices = [...(containerRef.current?.querySelectorAll('[role="option"]:not(:disabled)') || [])];
+                    const index = choices.indexOf(event.currentTarget);
+                    choices[index + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
+                  }}
                   onClick={() => selectOption(option.value)}
                 >
                   {option.label}
@@ -2401,19 +2495,31 @@ function SearchableAdminSelect({ label, value, options, placeholder, onChange, s
             </div>
           </div>
         )}
+        {required && (
+          <select
+            className="admin-search-select-native"
+            value={selectedValue}
+            required
+            disabled={disabled}
+            aria-hidden="true"
+            role="none"
+            tabIndex={-1}
+            onChange={() => {}}
+            onInvalid={(event) => {
+              event.preventDefault();
+              openMenu();
+              window.requestAnimationFrame(() => triggerRef.current?.focus());
+            }}
+          >
+            {sortedOptions.map((option, index) => (
+              <option value={option.value} disabled={option.disabled} key={`${option.value}-${index}`}>{option.label}</option>
+            ))}
+          </select>
+        )}
       </div>
     </div>
   );
 }
-
-const mergeAdminManagementRecords = (preferredRecords, additionalRecords) => {
-  const merged = new Map();
-  for (const record of [...preferredRecords, ...additionalRecords]) {
-    const id = String(record.id || record._id || '');
-    if (id) merged.set(id, record);
-  }
-  return [...merged.values()];
-};
 
 function DeletedRecordMarker({ label }) {
   return <span className="deleted-record-marker" role="status" title={`${label} was permanently deleted.`}>NULL · {label}</span>;
@@ -2441,6 +2547,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
   const [creating, setCreating] = useState(false);
   const [createDraft, setCreateDraft] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [updatingCustomerId, setUpdatingCustomerId] = useState('');
   const requestIdRef = useRef(0);
   const recordsRef = useRef(records);
   recordsRef.current = records;
@@ -2711,7 +2818,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
         locationLat: record.location?.lat ?? '',
         locationLng: record.location?.lng ?? '',
         locationPinCode: record.location?.pinCode || '',
-        isActive: record.isActive,
+        isActive: record.isActive !== false,
       }
       : {
         ownerId: record.ownerId?.id || record.ownerId?._id || '',
@@ -2723,7 +2830,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
         lng: record.lng,
         pinCode: record.pinCode || '',
         image: record.image || '',
-        isActive: record.isActive,
+        isActive: record.isActive !== false,
         isApproved: record.isApproved,
         isOpen: record.isOpen,
         services: record.services.map((service) => ({ _id: service._id, name: service.name, category: service.category, price: service.price, durationMinutes: service.durationMinutes })),
@@ -2735,6 +2842,20 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
     setSaving(true);
     setError('');
     try {
+      const existingRecord = records.find((record) => String(record.id || record._id) === String(editingId));
+      const nextIsActive = draft.isActive !== false;
+      if (existingRecord && nextIsActive !== (existingRecord.isActive !== false)) {
+        const entity = section === 'customers' ? 'customer account' : 'salon';
+        const name = existingRecord.name || `this ${entity}`;
+        if (!await onConfirm({
+          title: nextIsActive ? `Unblock this ${entity}?` : `Block this ${entity}?`,
+          message: nextIsActive
+            ? `Restore access for ${name}? Any other edited details will also be saved.`
+            : `Restrict access for ${name}? Any other edited details will also be saved.`,
+          confirmLabel: nextIsActive ? 'Unblock' : 'Block',
+          danger: !nextIsActive,
+        })) return;
+      }
       const endpoint = section === 'customers' ? 'customers' : 'salons';
       let body = draft;
       if (section === 'customers') {
@@ -2776,6 +2897,55 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
       setError(requestError.message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const toggleCustomerAccess = async (record) => {
+    const recordId = String(record.id || record._id);
+    const isActive = record.isActive !== false;
+    if (!await onConfirm({
+      title: isActive ? 'Block this customer account?' : 'Unblock this customer account?',
+      message: isActive
+        ? `Restrict ${record.name || 'this customer'} to administrator chat and sign-out only?`
+        : `Restore normal access for ${record.name || 'this customer'}?`,
+      confirmLabel: isActive ? 'Block account' : 'Unblock account',
+      danger: isActive,
+    })) return;
+    setUpdatingCustomerId(recordId);
+    setError('');
+    try {
+      const result = await api(`/api/admin/management/customers/${recordId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !isActive }),
+      });
+      announce(result);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setUpdatingCustomerId('');
+    }
+  };
+
+  const toggleSalonAccess = async (record) => {
+    const recordId = String(record.id || record._id);
+    const isActive = record.isActive !== false;
+    if (!await onConfirm({
+      title: isActive ? 'Block this salon?' : 'Unblock this salon?',
+      message: isActive
+        ? `Customers will not be able to access ${record.name || 'this salon'} until it is unblocked.`
+        : `Restore customer access to ${record.name || 'this salon'}?`,
+      confirmLabel: isActive ? 'Block salon' : 'Unblock salon',
+      danger: isActive,
+    })) return;
+    setError('');
+    try {
+      const result = await api(`/api/admin/management/salons/${recordId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !isActive }),
+      });
+      announce(result);
+    } catch (requestError) {
+      setError(requestError.message);
     }
   };
 
@@ -2954,25 +3124,25 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
       <div className={`admin-management-filters ${section === 'bookings' ? 'admin-booking-filters' : ''}`}>
         <label className="admin-record-search">Search {section === 'customers' ? 'UID, name, email, phone, or location' : section === 'salons' ? 'salon, owner UID/name/email, city, address, or service' : 'customer or salon UID, name, or service'}<input value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} placeholder="Type to search..." /></label>
         {section === 'customers' && <>
-          <label>Account status<select value={activeFilter} onChange={(event) => { setActiveFilter(event.target.value); setPage(1); }}><option value="">All active accounts</option><option value="true">Active</option><option value="false">Blocked</option><option value="deleted">Deleted accounts</option></select></label>
+          <SearchableSelect label="Account status" value={activeFilter} onChange={(event) => { setActiveFilter(event.target.value); setPage(1); }}><option value="">All active accounts</option><option value="true">Active</option><option value="false">Blocked</option><option value="deleted">Deleted accounts</option></SearchableSelect>
         </>}
-        {section === 'salons' && <label>Salon status<select value={activeFilter} onChange={(event) => { setActiveFilter(event.target.value); setPage(1); }}><option value="">All active salons</option><option value="true">Active</option><option value="false">Blocked</option><option value="pending">Pending approval</option><option value="approved">Approved</option><option value="open">Open</option><option value="closed">Closed</option><option value="deleted">Deleted salons / owners</option></select></label>}
+        {section === 'salons' && <SearchableSelect label="Salon status" value={activeFilter} onChange={(event) => { setActiveFilter(event.target.value); setPage(1); }}><option value="">All active salons</option><option value="true">Active</option><option value="false">Blocked</option><option value="pending">Pending approval</option><option value="approved">Approved</option><option value="open">Open</option><option value="closed">Closed</option><option value="deleted">Deleted salons / owners</option></SearchableSelect>}
         {section === 'bookings' && <>
-          <label>Booking status<select value={bookingStatus} onChange={(event) => { setBookingStatus(event.target.value); setPage(1); }}><option value="">All statuses</option><option value="pending_payment">Pending payment</option><option value="waiting">Waiting</option><option value="in_service">In service</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option><option value="rejected">Rejected</option></select></label>
-          <SearchableAdminSelect
-            label="People"
+          <SearchableSelect label="Booking status" value={bookingStatus} onChange={(event) => { setBookingStatus(event.target.value); setPage(1); }}><option value="">All statuses</option><option value="pending_payment">Pending payment</option><option value="waiting">Waiting</option><option value="in_service">In service</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option><option value="rejected">Rejected</option></SearchableSelect>
+          <SearchableSelect
+            label="Customer"
             value={bookingCustomer}
-            placeholder="All people"
+            placeholder="All customers"
             options={[
-              { value: '', label: 'All people' },
-              ...customers.map((customer) => ({
+              { value: '', label: 'All customers' },
+              ...customers.filter((customer) => customer.role === 'user').map((customer) => ({
                 value: customer.id,
                 label: `${customer.name || 'Customer'}${customer.email ? ` · ${customer.email}` : ''}${customer.uid ? ` · ${customer.uid}` : ''}`,
               })),
             ]}
-            onChange={(value) => { setBookingCustomer(value); setPage(1); }}
+            onChange={(event) => { setBookingCustomer(event.target.value); setPage(1); }}
           />
-          <SearchableAdminSelect
+          <SearchableSelect
             label="Salon"
             value={bookingSalon}
             placeholder="All salons"
@@ -2983,7 +3153,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                 label: `${salon.name || 'Salon'}${salon.ownerName ? ` · ${salon.ownerName}` : ''}${salon.ownerEmail ? ` · ${salon.ownerEmail}` : ''}${salon.ownerUid ? ` · ${salon.ownerUid}` : ''}`,
               })),
             ]}
-            onChange={(value) => { setBookingSalon(value); setPage(1); }}
+            onChange={(event) => { setBookingSalon(event.target.value); setPage(1); }}
           />
           <label>Booked from<input type="date" value={bookingFromDate} max={bookingToDate || undefined} onChange={(event) => { setBookingFromDate(event.target.value); setPage(1); }} /></label>
           <label>Booked to<input type="date" value={bookingToDate} min={bookingFromDate || undefined} onChange={(event) => { setBookingToDate(event.target.value); setPage(1); }} /></label>
@@ -3000,7 +3170,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
             <div className="admin-editor-grid">
               <label>Full name<input value={createDraft.name} onChange={(event) => setCreateDraft((current) => ({ ...current, name: event.target.value }))} maxLength={80} required /></label>
               <label>Email<input type="email" value={createDraft.email} onChange={(event) => setCreateDraft((current) => ({ ...current, email: event.target.value }))} required /></label>
-              <label>Account type<select value={createDraft.role} onChange={(event) => setCreateDraft((current) => ({ ...current, role: event.target.value }))}><option value="user">Customer</option><option value="owner">Salon owner</option></select></label>
+              <SearchableSelect label="Account type" value={createDraft.role} onChange={(event) => setCreateDraft((current) => ({ ...current, role: event.target.value }))}><option value="user">Customer</option><option value="owner">Salon owner</option></SearchableSelect>
               <label>Location / area<input value={createDraft.locationLabel} onChange={(event) => updateCreateField('locationLabel', event.target.value)} maxLength={160} /></label>
               <CoordinateFields latitude={createDraft.locationLat} longitude={createDraft.locationLng} pinCode={createDraft.locationPinCode} onChange={(field, value) => updateCreateField(field === 'lat' ? 'locationLat' : field === 'lng' ? 'locationLng' : 'locationPinCode', value)} onError={setError} required={false} />
               <p className="fine-print admin-editor-note">A random initial password is generated. The account holder must use Forgot password to set their own password.</p>
@@ -3008,7 +3178,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
           ) : (
             <>
               <div className="admin-editor-grid">
-                <label>Salon owner<select value={createDraft.ownerId} onChange={(event) => setCreateDraft((current) => ({ ...current, ownerId: event.target.value }))} required><option value="">Choose an owner</option>{customers.filter((customer) => customer.role === 'owner').map((owner) => <option key={owner.id} value={owner.id}>{owner.name} · {owner.email} · {owner.uid}</option>)}</select></label>
+                <SearchableSelect label="Salon owner" value={createDraft.ownerId} onChange={(event) => setCreateDraft((current) => ({ ...current, ownerId: event.target.value }))} required><option value="">Choose an owner</option>{customers.filter((customer) => customer.role === 'owner').map((owner) => <option key={owner.id} value={owner.id}>{owner.name} · {owner.email} · {owner.uid}</option>)}</SearchableSelect>
                 <label>Salon name<input value={createDraft.name} onChange={(event) => setCreateDraft((current) => ({ ...current, name: event.target.value }))} required /></label>
                 <label>City<input value={createDraft.city} onChange={(event) => updateCreateField('city', event.target.value)} required /></label>
                 <label>Address<input value={createDraft.address} onChange={(event) => updateCreateField('address', event.target.value)} required /></label>
@@ -3032,14 +3202,39 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
           if (!record || typeof record !== 'object') return null;
           const recordId = record.id || record._id;
           const isEditing = editingId === recordId;
+          const customerIsActive = record.isActive !== false;
+          const customerMobile = record.contactPhone || record.phone || '';
+          const customerVerifiedPhone = record.phone && record.phone !== customerMobile ? record.phone : '';
+          const customerCallHref = !record.isDeleted ? getTelHref(customerMobile) : '';
+          const ownerMobile = record.ownerId?.contactPhone || record.ownerId?.phone || '';
+          const salonMobile = record.phone || '';
+          const salonCallHref = !record.isDeleted && !record.ownerId?.isDeleted
+            ? getTelHref(ownerMobile || salonMobile)
+            : '';
           return (
             <article
-              className={`panel-box admin-record-card ${section === 'bookings' ? 'admin-booking-record-card' : ''} ${section === 'salons' ? 'admin-salon-record-card' : ''} ${String(recordId) === bookingFocusId ? 'admin-booking-focused' : ''}`}
+              className={`panel-box admin-record-card ${section === 'bookings' ? 'admin-booking-record-card' : ''} ${section === 'salons' ? 'admin-salon-record-card' : ''} ${section === 'customers' ? 'admin-customer-record-card' : ''} ${String(recordId) === bookingFocusId ? 'admin-booking-focused' : ''}`}
               key={recordId}
               ref={section === 'bookings' && String(recordId) === bookingFocusId ? focusedBookingRef : undefined}
             >
               {section === 'customers' && <>
-                <div className="admin-record-summary"><div><strong>{record.name}</strong><span>UID: {record.uid || 'Pending assignment'}</span><span>{record.email || 'No email'}{record.phone ? ` · ${record.phone}` : ''}{record.contactPhone ? ` · Contact ${record.contactPhone}` : ''}</span><span>Account created: {(record.accountCreatedAt || record.createdAt) ? new Date(record.accountCreatedAt || record.createdAt).toLocaleString() : 'Unknown'}</span><span>Last updated: {record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'Unknown'}</span></div><div className="admin-record-badges"><span className="status-pill">Customer</span>{record.isDeleted ? <DeletedRecordMarker label="Customer account deleted" /> : <span className={`status-pill ${record.isActive ? 'status-waiting' : 'status-cancelled'}`}>{record.isActive ? 'Active' : 'Blocked'}</span>}</div></div>
+                <div className="admin-record-summary admin-customer-summary">
+                  <div className="admin-customer-information">
+                    <div className="admin-customer-heading">
+                      <strong>{record.name}</strong>
+                      {customerCallHref && <a className="admin-call-button" href={customerCallHref} aria-label={`Call ${record.name || 'customer'}`} title={`Call ${record.name || 'customer'}`}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 3.5h3l2 5-2 1.5a15 15 0 0 0 6.5 6.5l1.5-2 5 2v3a1 1 0 0 1-1 1A17 17 0 0 1 3.5 4.5a1 1 0 0 1 1-1Z" /></svg></a>}
+                    </div>
+                    <div className="admin-customer-details">
+                      <div className="admin-customer-detail"><strong>UID</strong><span>{record.uid || 'Pending assignment'}</span></div>
+                      <div className="admin-customer-detail"><strong>Email</strong><span>{record.email || 'Not added'}</span></div>
+                      <div className="admin-customer-detail"><strong>Mobile number</strong><span>{customerMobile || 'Not added'}</span></div>
+                      {customerVerifiedPhone && <div className="admin-customer-detail"><strong>Verified phone</strong><span>{customerVerifiedPhone}</span></div>}
+                      <div className="admin-customer-detail"><strong>Account created</strong><span>{(record.accountCreatedAt || record.createdAt) ? new Date(record.accountCreatedAt || record.createdAt).toLocaleString() : 'Unknown'}</span></div>
+                      <div className="admin-customer-detail"><strong>Last updated</strong><span>{record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'Unknown'}</span></div>
+                    </div>
+                  </div>
+                  <div className="admin-record-badges"><span className="status-pill">Customer</span>{record.isDeleted ? <DeletedRecordMarker label="Customer account deleted" /> : <span className={`status-pill ${customerIsActive ? 'status-waiting' : 'status-cancelled'}`}>{customerIsActive ? 'Active' : 'Blocked'}</span>}</div>
+                </div>
                 {!record.isDeleted && isEditing && (
                   <form className="admin-record-editor" onSubmit={submitEdit}>
                     <div className="admin-editor-grid">
@@ -3048,8 +3243,8 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                       <label>Profile image (data URL)<input value={draft.profileImage || ''} onChange={(event) => updateDraft('profileImage', event.target.value)} /></label>
                       <label>Verified phone<input value={draft.phone} onChange={(event) => updateDraft('phone', event.target.value)} placeholder="+country code or blank" /></label>
                       <label>Contact phone<input value={draft.contactPhone} onChange={(event) => updateDraft('contactPhone', event.target.value)} /></label>
-                      <label>Account type<select value={draft.role} onChange={(event) => updateDraft('role', event.target.value)}><option value="user">Customer</option><option value="owner">Salon owner</option></select></label>
-                      <label>Gender<input value={draft.gender} onChange={(event) => updateDraft('gender', event.target.value)} /></label>
+                      <SearchableSelect label="Account type" value={draft.role} onChange={(event) => updateDraft('role', event.target.value)}><option value="user">Customer</option><option value="owner">Salon owner</option></SearchableSelect>
+                      <SearchableSelect label="Gender" value={draft.gender} onChange={(event) => updateDraft('gender', event.target.value)}><option value="">Not specified</option><option value="Male">Male</option><option value="Female">Female</option><option value="Others">Others</option></SearchableSelect>
                       <label>Date of birth<input type="date" value={draft.dateOfBirth} onChange={(event) => updateDraft('dateOfBirth', event.target.value)} /></label>
                       <label>Location<input value={draft.locationLabel} onChange={(event) => updateDraft('locationLabel', event.target.value)} /></label>
                       <CoordinateFields latitude={draft.locationLat} longitude={draft.locationLng} pinCode={draft.locationPinCode} onChange={(field, value) => updateDraft(field === 'lat' ? 'locationLat' : field === 'lng' ? 'locationLng' : 'locationPinCode', value)} onError={setError} required={false} />
@@ -3058,7 +3253,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                     <div className="admin-editor-actions"><button className="button button-primary button-small" disabled={saving}>Save customer</button><button type="button" className="text-button" onClick={() => { setEditingId(''); setDraft(null); }}>Cancel</button></div>
                   </form>
                 )}
-                {!record.isDeleted && !isEditing && <div className="admin-record-actions"><button className="button button-soft button-small" onClick={() => startEdit(record)}>Edit</button><button className="button button-soft button-small" onClick={async () => { try { const result = await api(`/api/admin/management/customers/${recordId}`, { method: 'PATCH', body: JSON.stringify({ isActive: !record.isActive }) }); announce(result); } catch (requestError) { setError(requestError.message); } }}>{record.isActive ? 'Block account' : 'Unblock account'}</button><button className="button button-delete-action button-small" onClick={() => deleteRecord(record)}>Delete</button></div>}
+                {!record.isDeleted && !isEditing && <div className="admin-record-actions"><button type="button" className="button button-soft button-small" onClick={() => startEdit(record)}>Edit</button><button type="button" className="button button-soft button-small" onClick={() => toggleCustomerAccess(record)} disabled={updatingCustomerId === String(recordId)}>{updatingCustomerId === String(recordId) ? (customerIsActive ? 'Blocking…' : 'Unblocking…') : customerIsActive ? 'Block account' : 'Unblock account'}</button><button type="button" className="button button-delete-action button-small" onClick={() => deleteRecord(record)}>Delete</button></div>}
               </>}
 
               {section === 'salons' && <>
@@ -3066,6 +3261,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                   <div className="admin-salon-summary-main">
                     <div className="admin-salon-heading">
                       <div><strong>{record.name}</strong>{record.isDeleted ? <DeletedRecordMarker label="Salon profile deleted" /> : <span>{[record.address, record.city].filter(Boolean).join(', ')}</span>}</div>
+                      {salonCallHref && <a className="admin-call-button" href={salonCallHref} aria-label={`Call ${record.ownerId?.name || 'salon owner'}`} title={`Call ${record.ownerId?.name || 'salon owner'}`}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 3.5h3l2 5-2 1.5a15 15 0 0 0 6.5 6.5l1.5-2 5 2v3a1 1 0 0 1-1 1A17 17 0 0 1 3.5 4.5a1 1 0 0 1 1-1Z" /></svg></a>}
                       <div className="admin-record-badges admin-salon-badges">
                         {record.isDeleted ? <DeletedRecordMarker label="Salon account deleted" /> : <>
                           <span className="status-pill">{record.isApproved ? 'Approved' : 'Pending'}</span>
@@ -3079,6 +3275,8 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                       <div className="admin-salon-detail"><strong>Owner account history</strong><span>Created: {record.ownerId?.createdAt ? new Date(record.ownerId.createdAt).toLocaleString() : 'Unknown'} · Updated: {record.ownerId?.updatedAt ? new Date(record.ownerId.updatedAt).toLocaleString() : 'Unknown'}</span></div>
                       <div className="admin-salon-detail"><strong>Salon account history</strong><span>Created: {record.createdAt ? new Date(record.createdAt).toLocaleString() : 'Unknown'} · Updated: {record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'Unknown'}</span></div>
                       <div className="admin-salon-detail admin-salon-services"><strong>Services &amp; prices</strong><span>{(Array.isArray(record.services) ? record.services : []).map((service) => `${service.name} ${money(service.price)}`).join(' · ')}</span></div>
+                      {ownerMobile && <div className="admin-salon-detail"><strong>Owner mobile</strong><span>{ownerMobile}</span></div>}
+                      {salonMobile && salonMobile !== ownerMobile && <div className="admin-salon-detail"><strong>Salon phone</strong><span>{salonMobile}</span></div>}
                     </div>
                   </div>
                 </div>
@@ -3086,7 +3284,7 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                   <form className="admin-record-editor" onSubmit={submitEdit}>
                     <div className="admin-editor-grid">
                       <label>Name<input value={draft.name} onChange={(event) => updateDraft('name', event.target.value)} required /></label>
-                      <label>Salon owner<select value={draft.ownerId} onChange={(event) => updateDraft('ownerId', event.target.value)} required><option value="">Select owner</option>{customers.filter((customer) => customer.role === 'owner').map((customer) => <option value={customer.id} key={customer.id}>{customer.name}{customer.email ? ` · ${customer.email}` : ''}{customer.uid ? ` · ${customer.uid}` : ''}</option>)}</select></label>
+                      <SearchableSelect label="Salon owner" value={draft.ownerId} onChange={(event) => updateDraft('ownerId', event.target.value)} required><option value="">Select owner</option>{customers.filter((customer) => customer.role === 'owner').map((customer) => <option value={customer.id} key={customer.id}>{customer.name}{customer.email ? ` · ${customer.email}` : ''}{customer.uid ? ` · ${customer.uid}` : ''}</option>)}</SearchableSelect>
                       <label>City<input value={draft.city} onChange={(event) => updateDraft('city', event.target.value)} required /></label>
                       <label>Address<input value={draft.address} onChange={(event) => updateDraft('address', event.target.value)} required /></label>
                       <CoordinateFields latitude={draft.lat} longitude={draft.lng} pinCode={draft.pinCode} onChange={updateDraft} onError={setError} currentLocationLabel="◎ Use my current location for the salon" />
@@ -3103,7 +3301,12 @@ function AdminManagement({ userId, customers = [], salons = [], bookingFocus, on
                     <div className="admin-editor-actions"><button className="button button-primary button-small" disabled={saving}>Save salon</button><button type="button" className="text-button" onClick={() => { setEditingId(''); setDraft(null); }}>Cancel</button></div>
                   </form>
                 )}
-                {!record.isDeleted && !isEditing && <div className="admin-record-actions admin-salon-actions">{record.ownerId && <button className="button button-soft button-small" onClick={() => startEdit(record)}>Edit</button>}{record.ownerId && <button className="button button-soft button-small" onClick={async () => { try { const result = await api(`/api/admin/management/salons/${recordId}`, { method: 'PATCH', body: JSON.stringify({ isActive: !record.isActive }) }); announce(result); } catch (requestError) { setError(requestError.message); } }}>{record.isActive ? 'Block salon' : 'Unblock salon'}</button>}{record.ownerId?.salonCount > 1 && <button className="button button-delete-action button-small" onClick={() => deleteRecord(record, 'salon')}>Delete salon</button>}{record.ownerId && <button className="button button-delete-action button-small" onClick={() => deleteRecord(record, 'owner')}>Delete owner account</button>}</div>}
+                {!record.isDeleted && !isEditing && <div className="admin-record-actions admin-salon-actions">
+                  {record.ownerId && <button className="button button-soft button-small" onClick={() => startEdit(record)} aria-label="Edit salon" title="Edit salon">Edit</button>}
+                  {record.ownerId && <button className="button button-soft button-small" onClick={() => toggleSalonAccess(record)} aria-label={record.isActive ? 'Block salon' : 'Unblock salon'} title={record.isActive ? 'Block salon' : 'Unblock salon'}>{record.isActive ? 'Block' : 'Unblock'}</button>}
+                  {record.ownerId?.salonCount > 1 && <button className="button button-delete-action button-small" onClick={() => deleteRecord(record, 'salon')} aria-label="Delete salon" title="Delete salon">Delete salon</button>}
+                  {record.ownerId && <button className="button button-delete-action button-small" onClick={() => deleteRecord(record, 'owner')} aria-label="Delete owner account" title="Delete owner account">Delete owner</button>}
+                </div>}
               </>}
 
               {section === 'bookings' && <>
@@ -3349,7 +3552,7 @@ function AuthDialog({ onClose, onSignedIn, notify }) {
               {mode === 'register' && (
                 <>
                   <label>Your name<input autoComplete="name" value={name} onChange={(event) => setName(event.target.value)} required maxLength={80} /></label>
-                  <label>Account type<select value={accountType} onChange={(event) => setAccountType(event.target.value)}><option value="user">Customer</option><option value="owner">Salon owner</option></select></label>
+                  <SearchableSelect label="Account type" value={accountType} onChange={(event) => setAccountType(event.target.value)}><option value="user">Customer</option><option value="owner">Salon owner</option></SearchableSelect>
                   <label>Mobile number<input type="tel" inputMode="tel" autoComplete="tel" placeholder="+91 98765 43210" value={mobileNumber} onChange={(event) => setMobileNumber(event.target.value)} maxLength={24} required /><small className="profile-field-hint">Required for every account. This number is saved without OTP verification.</small></label>
                 </>
               )}
@@ -4679,9 +4882,9 @@ function MessagesPage({
                           </a>)}
                         </span>}
                         {isOwnerCustomerConversation && ownerSalons.length > 0 && <div className="messages-owner-block">
-                          <select aria-label="Select salon for customer block" value={ownerBlockSalonId} onChange={(event) => setOwnerBlockSalonId(event.target.value)}>
+                          <SearchableSelect aria-label="Select salon for customer block" label="Salon" showLabel={false} value={ownerBlockSalonId} onChange={(event) => setOwnerBlockSalonId(event.target.value)}>
                             {ownerSalons.map((salon) => <option value={salon.id} key={salon.id}>{salon.name}</option>)}
-                          </select>
+                          </SearchableSelect>
                           <button className="messages-action-button" type="button" onClick={changeOwnerBlock}>
                             {isBlockedInSelectedSalon ? 'Unblock at salon' : 'Block at salon'}
                           </button>
@@ -5502,6 +5705,15 @@ function NotificationsPage({
       <div className="notifications-list">{notifications.map((notification) => {
         const details = notification.details || {};
         const createdAt = new Date(notification.createdAt).getTime();
+        const notificationDate = Number.isFinite(createdAt) ? new Date(createdAt) : null;
+        const notificationTimestamp = notificationDate
+          ? notificationDate.toLocaleString(undefined, { day: '2-digit', month: 'short', year: '2-digit', hour: 'numeric', minute: '2-digit' })
+          : 'Date unavailable';
+        const notificationTitle = notification.type === 'booking_created'
+          ? 'New booking'
+          : notification.type === 'upi_reference_submitted'
+            ? 'UPI reference submitted'
+            : notification.title;
         const elapsedSeconds = Number.isFinite(createdAt) ? Math.max(0, Math.floor((now - createdAt) / 1000)) : 0;
         const remainingSeconds = Number.isFinite(details.estimatedWaitMinutes)
           ? Math.max(0, Math.ceil(details.estimatedWaitMinutes * 60 - elapsedSeconds))
@@ -5515,34 +5727,42 @@ function NotificationsPage({
           <span className="notification-icon" aria-hidden="true">◷</span>
           <div className="notification-card-content">
             <div className="notification-title-row">
-              <h2>{notification.title}</h2>
-              {isAdmin && <button
-                className={`notification-star-button ${notification.starredAt ? 'is-starred' : ''}`}
-                type="button"
-                disabled={!isOnline || pendingStarIds.has(notification.id)}
-                aria-label={notification.starredAt ? 'Remove notification from starred' : 'Star notification'}
-                aria-pressed={Boolean(notification.starredAt)}
-                title={notification.starredAt ? 'Unstar notification' : 'Star notification'}
-                onClick={() => toggleStar(notification)}
-              >{notification.starredAt ? '★' : '☆'}</button>}
+              <h2>{notificationTitle}</h2>
+              <div className="notification-title-actions">
+                {isAdmin && ['booking_created', 'upi_reference_submitted'].includes(notification.type) && notification.bookingId && <button className="notification-open-booking" type="button" onClick={() => openBookingNotification(notification)} disabled={!isOnline} aria-label="Open booking in admin management" title="Open booking">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg>
+                </button>}
+                {isAdmin && <button
+                  className={`notification-star-button ${notification.starredAt ? 'is-starred' : ''}`}
+                  type="button"
+                  disabled={!isOnline || pendingStarIds.has(notification.id)}
+                  aria-label={notification.starredAt ? 'Remove notification from starred' : 'Star notification'}
+                  aria-pressed={Boolean(notification.starredAt)}
+                  title={notification.starredAt ? 'Unstar notification' : 'Star notification'}
+                  onClick={() => toggleStar(notification)}
+                >{notification.starredAt ? '★' : '☆'}</button>}
+              </div>
             </div>
             <p>{getNotificationPanelMessage(notification, isAdmin)}</p>
             {(details.customerName || (isAdmin && details.customerUid) || details.upiReference || Number.isFinite(details.paymentAmount) || details.salonName || details.services?.length || Number.isFinite(details.total) || remainingSeconds !== null) && <div className="notification-details">
-              {details.customerName && <span><strong>Customer</strong>{details.customerName}</span>}
-              {isAdmin && details.customerUid && <span><strong>Customer UID</strong>{details.customerUid}</span>}
-              {details.salonName && <span className="notification-detail-wide"><strong>Salon</strong>{details.salonName}{[details.salonAddress, details.salonCity].filter(Boolean).join(', ') && <small>{[details.salonAddress, details.salonCity].filter(Boolean).join(', ')}</small>}</span>}
-              {!!details.services?.length && <span className="notification-detail-wide"><strong>Services</strong>{details.services.map((service) => `${service.name}${Number.isFinite(service.price) ? ` · ${money(service.price)}` : ''}${Number.isFinite(service.durationMinutes) ? ` · ${service.durationMinutes} min` : ''}`).join(' · ')}</span>}
-              {Number.isFinite(details.total) && <span><strong>Total</strong>{money(details.total)}</span>}
-              {Number.isFinite(details.paymentAmount) && <span><strong>UPI advance</strong>{money(details.paymentAmount)}</span>}
-              {details.upiReference && <span className="notification-detail-wide"><strong>UPI reference</strong>{details.upiReference}</span>}
-              {Number.isFinite(details.queuePosition) && <span className="notification-detail-wide"><strong>Queue</strong>Position {details.queuePosition} · {details.peopleAhead || 0} {details.peopleAhead === 1 ? 'person' : 'people'} ahead</span>}
-              {remainingSeconds !== null && <span className="notification-countdown notification-detail-wide"><strong>Wait estimate</strong><b>{formatClockDuration(remainingSeconds)}</b></span>}
-              {(details.salonEmail || details.salonPhone) && <span className="notification-detail-wide"><strong>Owner contact</strong><span className="notification-contact">{details.salonEmail && <a href={`mailto:${details.salonEmail}`}>{details.salonEmail}</a>}{details.salonPhone && <a href={`tel:${details.salonPhone}`}>{details.salonPhone}</a>}</span></span>}
+              {(details.customerName || Number.isFinite(details.total) || Number.isFinite(details.paymentAmount)) && <div className="notification-details-summary">
+                {details.customerName && <span><strong>Customer</strong>{details.customerName}</span>}
+                {Number.isFinite(details.total) && <span><strong>Total</strong>{money(details.total)}</span>}
+                {Number.isFinite(details.paymentAmount) && <span><strong>UPI advance</strong>{money(details.paymentAmount)}</span>}
+              </div>}
+              {(isAdmin && details.customerUid || details.salonName || details.services?.length || details.upiReference || Number.isFinite(details.queuePosition) || remainingSeconds !== null || details.salonEmail || details.salonPhone) && <div className="notification-details-expanded">
+                {isAdmin && details.customerUid && <span><strong>Customer UID</strong>{details.customerUid}</span>}
+                {details.salonName && <span><strong>Salon</strong>{details.salonName}{[details.salonAddress, details.salonCity].filter(Boolean).join(', ') && <small>{[details.salonAddress, details.salonCity].filter(Boolean).join(', ')}</small>}</span>}
+                {!!details.services?.length && <span><strong>Services</strong>{details.services.map((service) => `${service.name}${Number.isFinite(service.price) ? ` · ${money(service.price)}` : ''}${Number.isFinite(service.durationMinutes) ? ` · ${service.durationMinutes} min` : ''}`).join(' · ')}</span>}
+                {details.upiReference && <span><strong>UPI reference</strong>{details.upiReference}</span>}
+                {Number.isFinite(details.queuePosition) && <span><strong>Queue</strong>Position {details.queuePosition} · {details.peopleAhead || 0} {details.peopleAhead === 1 ? 'person' : 'people'} ahead</span>}
+                {remainingSeconds !== null && <span className="notification-countdown"><strong>Wait estimate</strong><b>{formatClockDuration(remainingSeconds)}</b></span>}
+                {(details.salonEmail || details.salonPhone) && <span><strong>Owner contact</strong><span className="notification-contact">{details.salonEmail && <a href={`mailto:${details.salonEmail}`}>{details.salonEmail}</a>}{details.salonPhone && <a href={`tel:${details.salonPhone}`}>{details.salonPhone}</a>}</span></span>}
+              </div>}
             </div>}
             <div className="notification-card-footer">
-              <time>{new Date(notification.createdAt).toLocaleString()}</time>
+              <time dateTime={notificationDate?.toISOString()} title={notificationDate?.toLocaleString()}>{notificationTimestamp}</time>
               {details.mapUrl && <a className="button button-soft button-small" href={details.mapUrl} target="_blank" rel="noopener noreferrer">Locate on map</a>}
-              {isAdmin && ['booking_created', 'upi_reference_submitted'].includes(notification.type) && notification.bookingId && <button className="button button-soft button-small notification-booking-link" type="button" onClick={() => openBookingNotification(notification)} disabled={!isOnline} aria-label="Open booking in admin management">Open booking <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg></button>}
               {isAdmin && view === 'starred' && notification.starredAt && <button className="button button-soft button-small notification-reference-link" type="button" onClick={() => openGeneralNotification(notification)} disabled={!isOnline} aria-label="Go to this notification in all notifications" title="Find in all notifications"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg></button>}
             </div>
             {isCustomer && notification.type === 'upi_reference_required' && notification.bookingId && <NotificationUpiReferenceForm bookingId={notification.bookingId} onSubmit={submitBookingReference} onCancel={cancelBookingFromNotification} isOnline={isOnline} />}
@@ -5927,8 +6147,8 @@ function OwnerCalendarDialog({ salonId, salonName, onClose }) {
           <button className="owner-calendar-today" type="button" onClick={showToday}>Today</button>
           <div className="owner-calendar-navigation">
             <button className="owner-calendar-arrow" type="button" onClick={() => changeMonth(-1)} aria-label="Previous month">‹</button>
-            <label className="owner-calendar-month-select"><span className="sr-only">Month</span><select value={month} onChange={(event) => changeMonthPart('month', event.target.value)}>{Array.from({ length: 12 }, (_, index) => <option value={index} key={index}>{new Date(2000, index, 1).toLocaleDateString(undefined, { month: 'long' })}</option>)}</select></label>
-            <label className="owner-calendar-year-select"><span className="sr-only">Year</span><select value={year} onChange={(event) => changeMonthPart('year', event.target.value)}>{years.map((optionYear) => <option value={optionYear} key={optionYear}>{optionYear}</option>)}</select></label>
+            <div className="owner-calendar-month-select"><SearchableSelect className="owner-calendar-month-select-control" aria-label="Month" label="Month" showLabel={false} value={month} onChange={(event) => changeMonthPart('month', event.target.value)}>{Array.from({ length: 12 }, (_, index) => <option value={index} key={index}>{new Date(2000, index, 1).toLocaleDateString(undefined, { month: 'long' })}</option>)}</SearchableSelect></div>
+            <div className="owner-calendar-year-select"><SearchableSelect className="owner-calendar-year-select-control" aria-label="Year" label="Year" showLabel={false} value={year} onChange={(event) => changeMonthPart('year', event.target.value)}>{years.map((optionYear) => <option value={optionYear} key={optionYear}>{optionYear}</option>)}</SearchableSelect></div>
             <button className="owner-calendar-arrow" type="button" onClick={() => changeMonth(1)} aria-label="Next month">›</button>
           </div>
         </div>
@@ -7728,9 +7948,9 @@ function App() {
           </div> */}
           <div className="filter-bar">
             <label className="check-filter"><input type="checkbox" checked={openOnly} onChange={(event) => setOpenOnly(event.target.checked)} /><span>Open now</span></label>
-            <select className="filter-select wait-filter" aria-label="Wait time filter" value={maxWait} onChange={(event) => setMaxWait(event.target.value)}><option value="">Waiting time</option><option value="10">Up to 10 min</option><option value="15">Up to 15 min</option><option value="20">Up to 20 min</option><option value="30">Up to 30 min</option><option value="45">Up to 45 min</option><option value="60">Up to 60 min</option><option value="90">Up to 90 min</option><option value="120">Up to 2 hours</option></select>
-            <select className="filter-select" aria-label="Service price filter" value={maxPrice} onChange={(event) => setMaxPrice(event.target.value)}><option value="">Any price</option><option value="100">Up to ₹100</option><option value="150">Up to ₹150</option><option value="200">Up to ₹200</option><option value="250">Up to ₹250</option><option value="300">Up to ₹300</option><option value="350">Up to ₹350</option><option value="400">Up to ₹400</option><option value="500">Up to ₹500</option><option value="1000">Up to ₹1,000</option></select>
-            <select className="filter-select" aria-label="Distance filter" value={maxDistance} onChange={(event) => { setMaxDistance(event.target.value); if (event.target.value && !location) locateMe(); }}><option value="">Any distance</option><option value="2">2 km</option><option value="5">5 km</option><option value="10">10 km</option><option value="25">25 km</option></select>
+            <SearchableSelect className="salon-filter-select" triggerClassName="filter-select wait-filter" label="Waiting time" showLabel={false} aria-label="Wait time filter" value={maxWait} onChange={(event) => setMaxWait(event.target.value)}><option value="">Waiting time</option><option value="10">Up to 10 min</option><option value="15">Up to 15 min</option><option value="20">Up to 20 min</option><option value="30">Up to 30 min</option><option value="45">Up to 45 min</option><option value="60">Up to 60 min</option><option value="90">Up to 90 min</option><option value="120">Up to 2 hours</option></SearchableSelect>
+            <SearchableSelect className="salon-filter-select" triggerClassName="filter-select" label="Service price" showLabel={false} aria-label="Service price filter" value={maxPrice} onChange={(event) => setMaxPrice(event.target.value)}><option value="">Any price</option><option value="100">Up to ₹100</option><option value="150">Up to ₹150</option><option value="200">Up to ₹200</option><option value="250">Up to ₹250</option><option value="300">Up to ₹300</option><option value="350">Up to ₹350</option><option value="400">Up to ₹400</option><option value="500">Up to ₹500</option><option value="1000">Up to ₹1,000</option></SearchableSelect>
+            <SearchableSelect className="salon-filter-select" triggerClassName="filter-select" label="Distance" showLabel={false} aria-label="Distance filter" value={maxDistance} onChange={(event) => { setMaxDistance(event.target.value); if (event.target.value && !location) locateMe(); }}><option value="">Any distance</option><option value="2">2 km</option><option value="5">5 km</option><option value="10">10 km</option><option value="25">25 km</option></SearchableSelect>
           </div>
           {!location && <p className="fine-print">{locationStatus === 'detecting' ? 'Detecting your location automatically. Allow the browser location prompt to calculate nearby distances and directions.' : locationStatus === 'imprecise' ? 'Getting a usable location fix. Distances will appear when the device provides one.' : 'Location is unavailable. Allow location access in your browser to calculate distances and directions; you can still search by area.'}{maxDistance ? ' The distance filter will apply when location is available.' : ''}</p>}
           {error && <div className="alert" role="alert"><span>{error}</span><button className="icon-button close-control" onClick={() => setError('')} aria-label="Dismiss error">×</button></div>}
@@ -7922,7 +8142,7 @@ function App() {
                 <LoadMoreButton shown={ownerSalonList.visibleItems.length} total={ownerSalons.length} onClick={ownerSalonList.loadMore} label="salons" />
               </div>
               <div className="panel-box queue-panel">
-                <div className="panel-title-row"><h3>Live queue</h3><select value={ownerSalonId} onChange={(event) => { setOwnerHasFutureBookings(false); setOwnerSalonId(event.target.value); }} aria-label="Choose salon"><option value="">Choose salon</option>{ownerSalons.map((salon) => <option key={salon.id} value={salon.id}>{salon.name}</option>)}</select></div>
+                <div className="panel-title-row"><h3>Live queue</h3><SearchableSelect className="owner-queue-salon-select" label="Choose salon" showLabel={false} value={ownerSalonId} onChange={(event) => { setOwnerHasFutureBookings(false); setOwnerSalonId(event.target.value); }} aria-label="Choose salon"><option value="">Choose salon</option>{ownerSalons.map((salon) => <option key={salon.id} value={salon.id}>{salon.name}</option>)}</SearchableSelect></div>
                 {!queue.length && <p className="muted">No customers are waiting right now.</p>}
                 {blockedCustomers.length > 0 && <section className="blocked-customers">
                   <h4>Blocked customers ({blockedCustomers.length})</h4>
@@ -7946,13 +8166,13 @@ function App() {
                     event.preventDefault();
                     setQueueStatus(booking.id, 'rejected', { rejectionReasonCode, rejectionDetails });
                   }}>
-                    <label>Reason for rejection<select value={rejectionReasonCode} onChange={(event) => setRejectionReasonCode(event.target.value)} required>
+                    <SearchableSelect label="Reason for rejection" value={rejectionReasonCode} onChange={(event) => setRejectionReasonCode(event.target.value)} required>
                       <option value="no_show">Customer did not arrive</option>
                       <option value="late_arrival">Customer arrived after their queue slot</option>
                       <option value="declined_service">Customer declined the service</option>
                       <option value="payment_issue">Customer could not complete payment</option>
                       <option value="other">Other</option>
-                    </select></label>
+                    </SearchableSelect>
                     <label>Additional details{rejectionReasonCode === 'other' ? ' (required)' : ' (optional)'}<textarea value={rejectionDetails} onChange={(event) => setRejectionDetails(event.target.value)} maxLength={500} rows={2} placeholder="Add a brief, factual explanation." required={rejectionReasonCode === 'other'} /></label>
                     <p className="fine-print">This removes the booking from the queue and emails the reason to the customer. Payment records are not changed.</p>
                     <div className="queue-rejection-actions"><button className="button button-primary button-small" type="submit" disabled={rejectionReasonCode === 'other' && !rejectionDetails.trim()}>Confirm rejection</button><button className="button button-soft button-small" type="button" onClick={() => setRejectingBookingId('')}>Keep in queue</button></div>
@@ -7986,7 +8206,7 @@ function App() {
               <button id="management-dashboard-tab" type="button" role="tab" aria-selected={adminDashboardTab === 'management'} aria-controls="management-dashboard-panel" className={adminDashboardTab === 'management' ? 'active' : ''} onClick={() => setAdminDashboardTab('management')}>Management dashboard</button>
             </div>
             <div id="admin-dashboard-panel" role="tabpanel" aria-labelledby="admin-dashboard-tab" hidden={adminDashboardTab !== 'dashboard'}>
-            <div className="report-controls admin-dashboard-controls"><select value={period} onChange={(event) => setPeriod(event.target.value)}><option value="day">Today</option><option value="week">This week</option><option value="month">This month</option><option value="year">This year</option></select><SearchableAdminSelect label="Salon" showLabel={false} value={reportSalon} placeholder="All salons" options={[{ value: '', label: 'All salons' }, ...reportSalons.map((salon) => ({ value: salon.id, label: `${salon.name || 'Salon'}${salon.ownerName ? ` · ${salon.ownerName}` : ''}${salon.ownerEmail ? ` · ${salon.ownerEmail}` : ''}${salon.ownerUid ? ` · ${salon.ownerUid}` : ''}` }))]} onChange={setReportSalon} /><SearchableAdminSelect label="Customer" showLabel={false} value={reportCustomer} placeholder="All customers" options={[{ value: '', label: 'All customers' }, ...adminCustomers.map((customer) => ({ value: customer.id, label: `${customer.name || 'Customer'}${customer.email ? ` · ${customer.email}` : ''}${customer.uid ? ` · ${customer.uid}` : ''}` }))]} onChange={setReportCustomer} /><select value={serviceCategory} onChange={(event) => setServiceCategory(event.target.value)}><option value="">All services</option>{reportCategories.map((category) => <option value={category} key={category}>{category}</option>)}</select><button className="button button-soft" onClick={clearReportFilters} disabled={!reportSalon && !reportCustomer && !serviceCategory}>Clear filters</button><button className="button button-soft" onClick={downloadReport}>↓ Export CSV</button></div>
+            <div className="report-controls admin-dashboard-controls"><SearchableSelect className="report-period-select" label="Period" showLabel={false} value={period} onChange={(event) => setPeriod(event.target.value)}><option value="day">Today</option><option value="week">This week</option><option value="month">This month</option><option value="year">This year</option></SearchableSelect><SearchableSelect label="Salon" showLabel={false} value={reportSalon} placeholder="All salons" options={[{ value: '', label: 'All salons' }, ...reportSalons.map((salon) => ({ value: salon.id, label: `${salon.name || 'Salon'}${salon.ownerName ? ` · ${salon.ownerName}` : ''}${salon.ownerEmail ? ` · ${salon.ownerEmail}` : ''}${salon.ownerUid ? ` · ${salon.ownerUid}` : ''}` }))]} onChange={(event) => setReportSalon(event.target.value)} /><SearchableSelect label="Customer" showLabel={false} value={reportCustomer} placeholder="All customers" options={[{ value: '', label: 'All customers' }, ...adminCustomers.filter((customer) => customer.role === 'user').map((customer) => ({ value: customer.id, label: `${customer.name || 'Customer'}${customer.email ? ` · ${customer.email}` : ''}${customer.uid ? ` · ${customer.uid}` : ''}` }))]} onChange={(event) => setReportCustomer(event.target.value)} /><SearchableSelect label="Service" showLabel={false} value={serviceCategory} onChange={(event) => setServiceCategory(event.target.value)}><option value="">All services</option>{reportCategories.map((category) => <option value={category} key={category}>{category}</option>)}</SearchableSelect><button className="button button-soft" onClick={clearReportFilters} disabled={!reportSalon && !reportCustomer && !serviceCategory}>Clear filters</button><button className="button button-soft" onClick={downloadReport}>↓ Export CSV</button></div>
             <ReportCards report={report} />
             <div className="panel-box report-breakdown"><h3>Service performance</h3>{report?.services?.length ? reportServiceList.visibleItems.map((service) => <div className="report-row" key={service.category}><span>{service.category}<small>{service.orders} services booked</small></span><strong>{money(service.revenue)}</strong></div>) : <p className="muted">No paid bookings in this period yet.</p>}<LoadMoreButton shown={reportServiceList.visibleItems.length} total={(report?.services || []).length} onClick={reportServiceList.loadMore} label="service categories" /></div>
             <div className="panel-box approvals"><div className="panel-title-row"><h3>Salon applications</h3><span className="result-count">{pendingSalons.length} pending</span></div>{!pendingSalons.length && <p className="muted">All caught up.</p>}{pendingSalonList.visibleItems.map((salon) => <div className="owner-salon-row" key={salon.id}><div><strong>{salon.name}</strong><small>{salon.address}, {salon.city} · {salon.ownerId?.name || 'Owner'}{salon.ownerId?.uid ? ` · UID: ${salon.ownerId.uid}` : ''}</small></div><div className="approval-actions"><button className="button button-primary button-small" onClick={() => setSalonApproval(salon.id, true)}>Approve</button><button className="button button-soft button-small" onClick={() => setSalonApproval(salon.id, false)}>Keep pending</button></div></div>)}<LoadMoreButton shown={pendingSalonList.visibleItems.length} total={pendingSalons.length} onClick={pendingSalonList.loadMore} label="salon applications" /></div>
@@ -8015,7 +8235,7 @@ function App() {
           </section>
         )}
 
-        {reportPathForOwner && page === 'salon' && <section className="dashboard-section owner-report"><div className="section-heading"><div><span className="eyebrow">Your ledger</span><h2>Sales &amp; activity</h2></div><div className="report-controls"><select value={period} onChange={(event) => setPeriod(event.target.value)}><option value="day">Today</option><option value="week">This week</option><option value="month">This month</option><option value="year">This year</option></select><select value={reportSalon} onChange={(event) => setReportSalon(event.target.value)}><option value="">All my salons</option>{reportSalons.map((salon) => <option value={salon.id} key={salon.id}>{salon.name}</option>)}</select><select value={serviceCategory} onChange={(event) => setServiceCategory(event.target.value)}><option value="">All services</option>{reportCategories.map((category) => <option value={category} key={category}>{category}</option>)}</select><button className="button button-soft" onClick={clearReportFilters} disabled={!reportSalon && !serviceCategory}>Clear filters</button><button className="button button-soft" onClick={downloadReport}>↓ Export CSV</button></div></div><ReportCards report={report} /><div className="panel-box report-breakdown"><h3>Service performance</h3>{reportServiceList.visibleItems.map((service) => <div className="report-row" key={service.category}><span>{service.category}<small>{service.orders} services booked</small></span><strong>{money(service.revenue)}</strong></div>)}<LoadMoreButton shown={reportServiceList.visibleItems.length} total={(report?.services || []).length} onClick={reportServiceList.loadMore} label="service categories" /></div></section>}
+        {reportPathForOwner && page === 'salon' && <section className="dashboard-section owner-report"><div className="section-heading"><div><span className="eyebrow">Your ledger</span><h2>Sales &amp; activity</h2></div><div className="report-controls"><SearchableSelect label="Period" showLabel={false} value={period} onChange={(event) => setPeriod(event.target.value)}><option value="day">Today</option><option value="week">This week</option><option value="month">This month</option><option value="year">This year</option></SearchableSelect><SearchableSelect label="Salon" showLabel={false} value={reportSalon} onChange={(event) => setReportSalon(event.target.value)}><option value="">All my salons</option>{reportSalons.map((salon) => <option value={salon.id} key={salon.id}>{salon.name}</option>)}</SearchableSelect><SearchableSelect label="Service" showLabel={false} value={serviceCategory} onChange={(event) => setServiceCategory(event.target.value)}><option value="">All services</option>{reportCategories.map((category) => <option value={category} key={category}>{category}</option>)}</SearchableSelect><button className="button button-soft" onClick={clearReportFilters} disabled={!reportSalon && !serviceCategory}>Clear filters</button><button className="button button-soft" onClick={downloadReport}>↓ Export CSV</button></div></div><ReportCards report={report} /><div className="panel-box report-breakdown"><h3>Service performance</h3>{reportServiceList.visibleItems.map((service) => <div className="report-row" key={service.category}><span>{service.category}<small>{service.orders} services booked</small></span><strong>{money(service.revenue)}</strong></div>)}<LoadMoreButton shown={reportServiceList.visibleItems.length} total={(report?.services || []).length} onClick={reportServiceList.loadMore} label="service categories" /></div></section>}
           </>
         )}
       </main>
