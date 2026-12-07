@@ -1914,7 +1914,7 @@ function OrdersHistoryPage({ user, onBack, serverClockOffsetMs, onClockSync, onC
         <label>Booked to<input type="date" value={toDate} min={fromDate || undefined} onChange={changeFilter(setToDate)} /></label>
         <label>From time<input type="time" value={fromTime} onChange={changeFilter(setFromTime)} /></label>
         <label>To time<input type="time" value={toTime} onChange={changeFilter(setToTime)} /></label>
-        <SearchableSelect label="Status" value={status} onChange={(event) => changeFilter(setStatus)(event.target.value)}><option value="">All statuses</option><option value="pending_payment">Pending payment</option><option value="waiting">Waiting</option><option value="in_service">In service</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option><option value="rejected">Rejected</option></SearchableSelect>
+        <SearchableSelect label="Status" value={status} onChange={changeFilter(setStatus)}><option value="">All statuses</option><option value="pending_payment">Pending payment</option><option value="waiting">Waiting</option><option value="in_service">In service</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option><option value="rejected">Rejected</option></SearchableSelect>
         <button className="button button-soft button-small" onClick={clearFilters} disabled={!salon && !fromDate && !toDate && !fromTime && !toTime && !status}>Clear filters</button>
       </div>
 
