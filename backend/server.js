@@ -5,6 +5,7 @@ const { connectDB } = require('./config/db');
 const { expirePendingPayments } = require('./controllers/bookingController');
 const ensureAdmin = require('./utils/ensureAdmin');
 const { sendQueueTurnNotifications } = require('./utils/queueTurnNotifications');
+const { sendDueAnnouncementNotifications } = require('./utils/announcementNotifications');
 const { isConfigured } = require('./utils/webPush');
 
 const start = async () => {
@@ -42,6 +43,21 @@ const start = async () => {
   }, 60_000);
   turnNotificationJob.unref();
   checkQueueTurnNotifications();
+  let announcementNotificationCheckRunning = false;
+  const checkAnnouncementNotifications = async () => {
+    if (announcementNotificationCheckRunning) return;
+    announcementNotificationCheckRunning = true;
+    try {
+      await sendDueAnnouncementNotifications();
+    } catch (error) {
+      console.error('Announcement notification check failed:', error.message);
+    } finally {
+      announcementNotificationCheckRunning = false;
+    }
+  };
+  const announcementNotificationJob = setInterval(checkAnnouncementNotifications, 15_000);
+  announcementNotificationJob.unref();
+  checkAnnouncementNotifications();
   app.listen(port, () => {
     console.log(`Salon booking API listening on port ${port}`);
   });

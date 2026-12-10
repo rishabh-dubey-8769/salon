@@ -5,6 +5,7 @@ import db from './config/db.js';
 import bookingController from './controllers/bookingController.js';
 import ensureAdmin from './utils/ensureAdmin.js';
 import queueTurnNotifications from './utils/queueTurnNotifications.js';
+import announcementNotifications from './utils/announcementNotifications.js';
 import webPush from './utils/webPush.js';
 
 let initializationPromise;
@@ -48,6 +49,7 @@ const runScheduledJobs = async () => {
   await initialize();
   await bookingController.expirePendingPayments();
   await queueTurnNotifications.sendQueueTurnNotifications();
+  await announcementNotifications.sendDueAnnouncementNotifications();
 };
 
 export default {

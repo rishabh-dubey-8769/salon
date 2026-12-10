@@ -4,6 +4,9 @@ compatibility_date = "2026-11-29"
 compatibility_flags = ["nodejs_compat", "no_handle_cross_request_promise_resolution"]
 workers_dev = true
 
+[triggers]
+crons = ["* * * * *"]
+
 [vars]
 NODE_ENV = "production"
 TRUST_PROXY = "1"
