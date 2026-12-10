@@ -3604,9 +3604,11 @@ function MessageComposer({ recipient, onSend, onClose }) {
   );
 }
 
+const hasExchangedMessages = (conversation) => Array.isArray(conversation.messages) && conversation.messages.length > 0;
+
 const mergeConversations = (current, incoming) => {
-  const conversationsById = new Map(current.map((conversation) => [conversation.id, conversation]));
-  for (const conversation of incoming) conversationsById.set(conversation.id, conversation);
+  const conversationsById = new Map(current.filter(hasExchangedMessages).map((conversation) => [conversation.id, conversation]));
+  for (const conversation of incoming.filter(hasExchangedMessages)) conversationsById.set(conversation.id, conversation);
   return [...conversationsById.values()].sort((first, second) =>
     new Date(second.lastMessageAt || 0).getTime() - new Date(first.lastMessageAt || 0).getTime()
   );
@@ -3755,8 +3757,9 @@ function MessagesPage({
         if (requestId !== inboxRequestRef.current) return;
         if (cached && Array.isArray(cached.conversations)) {
           hasCachedInbox = true;
-          conversationsRef.current = cached.conversations;
-          setConversations(cached.conversations);
+          const cachedConversations = cached.conversations.filter(hasExchangedMessages);
+          conversationsRef.current = cachedConversations;
+          setConversations(cachedConversations);
           loadedConversationPageRef.current = cached.pagesLoaded || 1;
           setHasMoreConversations(isOnline && loadedConversationPageRef.current < (cached.pages || 1));
           setError('');
@@ -3777,7 +3780,7 @@ function MessagesPage({
     try {
       const result = await api('/api/messages?page=1&limit=10');
       if (requestId === inboxRequestRef.current) {
-        const pageConversations = result.conversations || [];
+        const pageConversations = (result.conversations || []).filter(hasExchangedMessages);
         const mergedConversations = quiet
           ? mergeConversations(conversationsRef.current, pageConversations)
           : pageConversations;
@@ -5588,6 +5591,17 @@ function NotificationsPage({
       notificationRequestRef.current += 1;
     };
   }, [loadNotifications, page]);
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return undefined;
+    const handleServiceWorkerMessage = (event) => {
+      if (event.data?.type === 'salonflow:refresh-navigation-badges') {
+        loadNotifications();
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleServiceWorkerMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', handleServiceWorkerMessage);
+  }, [loadNotifications]);
 
   useEffect(() => {
     if (!focusNotificationId || loading || view !== 'all') return undefined;
