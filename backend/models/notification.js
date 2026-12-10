@@ -59,9 +59,11 @@ const notificationSchema = new mongoose.Schema(
         'salon_approved',
         'account_blocked',
         'admin_broadcast',
+        'admin_announcement',
       ],
       required: true,
     },
+    announcementId: { type: mongoose.Schema.Types.ObjectId, ref: 'Announcement' },
     title: { type: String, required: true, maxlength: 120 },
     message: { type: String, required: true, maxlength: 2000 },
     details: { type: notificationDetailsSchema, default: undefined },
@@ -80,6 +82,10 @@ notificationSchema.index(
 notificationSchema.index(
   { userId: 1, bookingId: 1, type: 1 },
   { unique: true, partialFilterExpression: { bookingId: { $exists: true } } }
+);
+notificationSchema.index(
+  { userId: 1, announcementId: 1 },
+  { unique: true, partialFilterExpression: { announcementId: { $exists: true } } }
 );
 notificationSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 

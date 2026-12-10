@@ -554,7 +554,10 @@ test('message inbox returns conversations in ten-item pages', async () => {
   const userId = new mongoose.Types.ObjectId();
   let requestedSkip;
   let requestedLimit;
-  const filter = { participantIds: userId };
+  const filter = {
+    participantIds: userId,
+    'messages.0': { $exists: true },
+  };
 
   Conversation.countDocuments = async (query) => {
     assert.deepEqual(query, filter);
@@ -685,7 +688,13 @@ test('message inbox normalizes populated owner IDs before salon lookup', async (
         { _id: viewerId, role: 'user' },
         { _id: { _id: ownerId }, role: 'owner', name: 'Salon Owner', email: 'owner@example.test' },
       ],
-      messages: [],
+      messages: [{
+        _id: new mongoose.Types.ObjectId(),
+        senderId: viewerId,
+        recipientId: ownerId,
+        text: 'Hello',
+        createdAt: new Date(),
+      }],
     }],
   });
   Salon.find = (query) => {

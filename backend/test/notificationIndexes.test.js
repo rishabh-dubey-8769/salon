@@ -32,3 +32,13 @@ test('notification index migration makes booking deduplication partial', async (
     Notification.createIndexes = originals.createIndexes;
   }
 });
+
+test('announcement notifications have a partial unique recipient deduplication index', () => {
+  const announcementIndex = Notification.schema.indexes().find(([fields, options]) =>
+    fields.userId === 1 &&
+    fields.announcementId === 1 &&
+    options.unique &&
+    options.partialFilterExpression?.announcementId?.$exists === true
+  );
+  assert.ok(announcementIndex);
+});

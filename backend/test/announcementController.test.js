@@ -1,6 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Announcement = require('../models/announcement');
+const Notification = require('../models/notification');
+const User = require('../models/user');
+const { notifyAnnouncementRecipients } = require('../utils/announcementNotifications');
 const {
   getActiveAnnouncement,
   parseAnnouncement,
@@ -133,6 +136,8 @@ test('admin announcement create, edit, and delete handlers persist validated mes
   const originalCreate = Announcement.create;
   const originalUpdate = Announcement.findOneAndUpdate;
   const originalDelete = Announcement.findByIdAndDelete;
+  const originalUserFind = User.find;
+  const originalNotificationUpdate = Notification.updateOne;
   const start = new Date(Date.now() - 60_000).toISOString();
   const end = new Date(Date.now() + 60_000).toISOString();
   const body = { audience: 'customers', message: '  Service update  ', startsAt: start, expiresAt: end };
@@ -151,6 +156,10 @@ test('admin announcement create, edit, and delete handlers persist validated mes
     deleted = id;
     return { id };
   };
+  User.find = () => ({
+    select() { return this; },
+    lean: async () => [],
+  });
 
   const invoke = async (controller, request) => {
     const response = createResponse();
@@ -182,6 +191,69 @@ test('admin announcement create, edit, and delete handlers persist validated mes
     Announcement.create = originalCreate;
     Announcement.findOneAndUpdate = originalUpdate;
     Announcement.findByIdAndDelete = originalDelete;
+    User.find = originalUserFind;
+    Notification.updateOne = originalNotificationUpdate;
+  }
+});
+
+test('active announcements create one deduplicated inbox notification per selected user', async () => {
+  const originalUserFind = User.find;
+  const originalNotificationUpdate = Notification.updateOne;
+  const userIds = ['customer-1', 'customer-2'];
+  const operations = [];
+  let audienceFilter;
+  User.find = (filter) => {
+    audienceFilter = filter;
+    return {
+      select() { return this; },
+      lean: async () => userIds.map((_id) => ({ _id })),
+    };
+  };
+  Notification.updateOne = async (...args) => { operations.push(args); };
+
+  try {
+    await notifyAnnouncementRecipients({
+      _id: 'announcement-1',
+      audience: 'customers',
+      message: 'A service update',
+      startsAt: new Date(Date.now() - 1000),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
+    assert.deepEqual(audienceFilter, { role: { $in: ['user'] } });
+    assert.equal(operations.length, 2);
+    assert.deepEqual(operations.map(([filter]) => filter.userId), userIds);
+    assert.ok(operations.every(([filter]) => filter.announcementId === 'announcement-1'));
+    assert.ok(operations.every(([, update]) => update.$setOnInsert.type === 'admin_announcement'));
+    assert.ok(operations.every(([, update]) => update.$setOnInsert.message === 'A service update'));
+  } finally {
+    User.find = originalUserFind;
+    Notification.updateOne = originalNotificationUpdate;
+  }
+});
+
+test('scheduled announcements are not delivered before their start time', async () => {
+  const originalUserFind = User.find;
+  let recipientLookupCount = 0;
+  User.find = () => {
+    recipientLookupCount += 1;
+    return {
+      select() { return this; },
+      lean: async () => [],
+    };
+  };
+
+  try {
+    await notifyAnnouncementRecipients({
+      _id: 'future-announcement',
+      audience: 'both',
+      message: 'Starts later',
+      startsAt: new Date(Date.now() + 60_000),
+      expiresAt: new Date(Date.now() + 120_000),
+    });
+    assert.equal(recipientLookupCount, 0);
+  } finally {
+    User.find = originalUserFind;
   }
 });
 

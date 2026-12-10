@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const Announcement = require('../models/announcement');
+const { notifyAnnouncementRecipients } = require('../utils/announcementNotifications');
 
 const MAX_ANNOUNCEMENT_DURATION_MS = 366 * 24 * 60 * 60 * 1000;
 const allowedAudiences = new Set(['customers', 'salon_owners', 'both']);
@@ -47,7 +48,18 @@ const createAnnouncement = async (req, res, next) => {
     const parsed = parseAnnouncement(req.body);
     if (parsed.error) return res.status(400).json({ success: false, message: parsed.error });
     const announcement = await Announcement.create(parsed.announcement);
-    return res.status(201).json({ success: true, announcement });
+    let notificationWarning = '';
+    try {
+      await notifyAnnouncementRecipients(announcement);
+    } catch (error) {
+      console.error('Announcement was published, but recipient notifications could not be created:', error.message);
+      notificationWarning = ' The announcement is published; some notifications may be delayed.';
+    }
+    return res.status(201).json({
+      success: true,
+      announcement,
+      ...(notificationWarning ? { message: `Announcement published.${notificationWarning}` } : {}),
+    });
   } catch (error) {
     return next(error);
   }

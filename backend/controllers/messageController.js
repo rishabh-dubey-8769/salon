@@ -632,7 +632,10 @@ const getInbox = async (req, res, next) => {
     if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 50) {
       return res.status(400).json({ success: false, message: 'Page must be a positive integer and limit must be between 1 and 50.' });
     }
-    const filter = { participantIds: req.user._id };
+    const filter = {
+      participantIds: req.user._id,
+      'messages.0': { $exists: true },
+    };
     if (req.user.isActive === false) {
       const admins = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
       filter.participantIds = {
